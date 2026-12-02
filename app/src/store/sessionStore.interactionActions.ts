@@ -38,6 +38,7 @@ import {
   remoteTarget,
   resetFanOut,
   restorePendingAttachments,
+  restoreQueuedAfterDispatchFailure,
   revokeAttachmentPreviews,
   saveApprovalPolicy,
   saveApprovalPolicies,
@@ -121,9 +122,11 @@ function drainQueuedPromptAfterReconfigure(
     .prompt(id, [{ type: "text", text: next.text }, ...next.skills], next.uploads)
     .catch((error) => {
       entry.dispatching = false;
+      restoreQueuedAfterDispatchFailure(entry, next);
       if (get().session?.id === id) {
         set((state) => ({
           error: String(error),
+          queued: entry.queued,
           // Same as `send`: a rejected invoke can leave the host's transient
           // `starting` flag set, so retire it here too.
           snapshot: state.snapshot.starting === true
@@ -452,9 +455,14 @@ export function createInteractionActions(set: SessionSet, get: SessionGet): Inte
         codeKeyAccountBinding(state.auth),
         specialistModelSettings(previousMeta?.specialist) ?? undefined,
       );
+    const sessionApprovalPolicy = effectiveApprovalPolicy(
+      state.approvalPolicy,
+      state.approvalPolicies,
+      session.id,
+    );
     const options: SessionOptions = {
       cwd: projectRoot,
-      mode: state.approvalPolicy,
+      mode: sessionApprovalPolicy,
       collaboration_mode: effectiveCollaborationMode(
         state.collaborationMode,
         state.collaborationModes,
@@ -506,7 +514,7 @@ export function createInteractionActions(set: SessionSet, get: SessionGet): Inte
         reasoningEffort: previousMeta?.specialist
           ? specialistModelSettings(previousMeta.specialist)?.reasoningEffort
           : effective.reasoningEffort,
-        approvalPolicy: state.approvalPolicy,
+        approvalPolicy: sessionApprovalPolicy,
         outputStyle: state.outputStyle,
       }, prefix);
       if (epochStale(operationEpoch) || !authAccountMatches(requestAuth, get().auth)) {
@@ -885,6 +893,10 @@ export function createInteractionActions(set: SessionSet, get: SessionGet): Inte
       // sibling session. The non-focused start screen keeps the global default.
       const next = { ...get().collaborationModes, [session.id]: mode };
       saveCollaborationModes(next, codeKeyAccountBinding(auth));
+      const liveEntry = liveSessions.get(session.id);
+      if (liveEntry) {
+        liveEntry.session = { ...liveEntry.session, collaboration_mode: mode };
+      }
       set({
         collaborationModes: next,
         session: { ...session, collaboration_mode: mode },
@@ -939,6 +951,10 @@ export function createInteractionActions(set: SessionSet, get: SessionGet): Inte
           { ...get().collaborationModes, [session.id]: "default" },
           codeKeyAccountBinding(get().auth),
         );
+        const liveEntry = liveSessions.get(session.id);
+        if (liveEntry) {
+          liveEntry.session = { ...liveEntry.session, collaboration_mode: "default" };
+        }
         set((state) => ({
           collaborationModes: { ...state.collaborationModes, [session.id]: "default" },
           session: state.session ? { ...state.session, collaboration_mode: "default" } : null,

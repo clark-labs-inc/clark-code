@@ -117,7 +117,7 @@ export function MobileRemoteAgent() {
           creds,
           hostId,
           instanceId,
-          1,
+          8,
           COMMAND_POLL_WAIT_MS,
         );
         if (stopped || !accountStillCurrent()) return;

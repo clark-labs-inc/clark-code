@@ -513,7 +513,13 @@ export function createAppActions(set: SessionSet, get: SessionGet): AppActions {
         // edge) means a permission prompt open at the finish moment never
         // strands the queue; `dispatching` prevents a double-send before the
         // new run shows up as busy.
-        if (!busyNow && !live.pending_permission && !entry.dispatching && entry.queued.length > 0) {
+        if (
+          !busyNow
+          && !live.pending_permission
+          && !entry.reconfiguring
+          && !entry.dispatching
+          && entry.queued.length > 0
+        ) {
           const [next, ...rest] = entry.queued;
           entry.dispatching = true;
           entry.queued = rest;
@@ -723,7 +729,8 @@ export function createAppActions(set: SessionSet, get: SessionGet): AppActions {
       set({ loadingMemory: false, memoryOverview, globalMemoryOverview, memoryStatus: null });
     } catch (e) {
       if (codeKeyAccountBinding(get().auth) !== accountScope) return;
-      await minLoadDuration(Promise.reject(e));
+      await minLoadDuration(Promise.resolve()).catch(() => {});
+      if (codeKeyAccountBinding(get().auth) !== accountScope) return;
       set({ loadingMemory: false, memoryStatus: `Could not read memory: ${String(e)}` });
     }
   },

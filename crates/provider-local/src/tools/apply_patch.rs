@@ -293,13 +293,29 @@ async fn prepare(ctx: &ToolCtx, operations: Vec<Operation>) -> Result<Vec<Prepar
 }
 
 async fn read_existing(ctx: &ToolCtx, path: &Path, display: &str) -> Result<String, String> {
-    ctx.guard_mutation(path, true).await?;
+    let guard_path = ctx
+        .sandbox
+        .resolve_existing(display)
+        .unwrap_or_else(|_| path.to_path_buf());
+    ctx.guard_mutation(&guard_path, true).await?;
     let bytes = ctx
         .executor
         .read(path)
         .await
         .map_err(|error| format!("{display}: {error}"))?;
     String::from_utf8(bytes).map_err(|_| format!("{display} is not UTF-8 text"))
+}
+
+fn find_line_aligned(haystack: &str, needle: &str, search_from: usize) -> Option<usize> {
+    let mut offset = search_from;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let pos = offset + rel;
+        if pos == 0 || haystack.as_bytes()[pos - 1] == b'\n' {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 fn apply_chunks(original: &str, chunks: &[Chunk], path: &str) -> Result<String, String> {
@@ -322,14 +338,14 @@ fn apply_chunks(original: &str, chunks: &[Chunk], path: &str) -> Result<String, 
                 .map(|offset| search_from + offset + 1)
                 .unwrap_or(text.len())
         } else {
-            let exact = text[search_from..]
-                .find(&old)
-                .map(|offset| search_from + offset);
-            let without_final_newline = old.strip_suffix('\n').and_then(|old| {
-                text[search_from..]
-                    .find(old)
-                    .map(|offset| search_from + offset)
-            });
+            let exact = find_line_aligned(&text, &old, search_from);
+            let without_final_newline = old
+                .strip_suffix('\n')
+                .and_then(|stripped| find_line_aligned(&text, stripped, search_from))
+                .filter(|&pos| {
+                    let end = pos + old.len() - 1;
+                    end == text.len() || text.as_bytes()[end] == b'\n'
+                });
             exact
                 .or(without_final_newline)
                 .ok_or_else(|| format!("expected lines not found in {path}"))?
@@ -337,7 +353,7 @@ fn apply_chunks(original: &str, chunks: &[Chunk], path: &str) -> Result<String, 
         let matched = if old.is_empty() || text[position..].starts_with(&old) {
             old.len()
         } else {
-            old.trim_end_matches('\n').len()
+            old.strip_suffix('\n').map_or(old.len(), str::len)
         };
         if chunk.eof && !text[position + matched..].trim_matches('\n').is_empty() {
             return Err(format!("end-of-file hunk did not match the end of {path}"));

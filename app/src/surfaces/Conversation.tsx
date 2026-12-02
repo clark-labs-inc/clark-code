@@ -109,10 +109,13 @@ export function Conversation({
   const [remoteHistoryLoading, setRemoteHistoryLoading] = useState(false);
   const auth = useSessionStore((s) => s.auth);
   const activity = currentActivity(snapshot);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   // Follow the live tail again when switching conversations.
   useEffect(() => {
     setHistoryEnd(null);
     setRemoteHistoryPages([]);
+    setRemoteHistoryLoading(false);
   }, [sessionId]);
   const historyPageView = useMemo(() => remoteHistoryPages.length === 0 ? null : ({
     timeline: remoteHistoryPages.flatMap((page) => page.items),
@@ -161,15 +164,19 @@ export function Conversation({
   const loadRemoteEarlier = useCallback(async () => {
     const creds = cloudCreds(auth);
     if (!creds || !sessionId || remoteHistoryLoading || remoteBeforeIndex <= 0) return;
+    const requestedSessionId = sessionId;
     setRemoteHistoryLoading(true);
     try {
-      const pages = await cloudGetTranscriptPages(creds, sessionId, remoteBeforeIndex, 4);
+      const pages = await cloudGetTranscriptPages(creds, requestedSessionId, remoteBeforeIndex, 4);
+      if (sessionIdRef.current !== requestedSessionId) return;
       if (pages.length > 0) {
         setRemoteHistoryPages(pages);
         setHistoryEnd(null);
       }
     } finally {
-      setRemoteHistoryLoading(false);
+      if (sessionIdRef.current === requestedSessionId) {
+        setRemoteHistoryLoading(false);
+      }
     }
   }, [auth, remoteBeforeIndex, remoteHistoryLoading, sessionId]);
   const enteringRows = enteringChatRowKeys(rowMotionRef.current, sessionId, rowKeys);
@@ -335,11 +342,16 @@ export function Conversation({
 
         {(hasLater || remoteHistoryPages.length > 0) && (
           <NewerHistoryControls
-            onNewer={() => remoteHistoryPages.length > 0
-              ? setRemoteHistoryPages([])
-              : setHistoryEnd(
-                end + TIMELINE_WINDOW >= timeline.length ? null : end + TIMELINE_WINDOW,
-              )}
+            onNewer={() => {
+              if (hasLater) {
+                setHistoryEnd(
+                  end + TIMELINE_WINDOW >= timeline.length ? null : end + TIMELINE_WINDOW,
+                );
+              } else {
+                setRemoteHistoryPages([]);
+                setHistoryEnd(null);
+              }
+            }}
             onLatest={() => {
               setRemoteHistoryPages([]);
               setHistoryEnd(null);

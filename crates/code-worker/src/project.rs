@@ -253,11 +253,22 @@ fn confined(raw: &str, root: &Path) -> Result<PathBuf, PluginError> {
         std::fs::canonicalize(root).map_err(|error| failed(error.to_string()))?;
         return Ok(path);
     }
-    if let Some(parent) = path.parent().filter(|parent| parent.exists()) {
-        ensure_resolved(
-            &std::fs::canonicalize(parent).map_err(|error| failed(error.to_string()))?,
-            root,
-        )?;
+    // Check the target itself when it exists (catching leaf symlinks inside the
+    // root that point outside), otherwise walk up to the nearest existing
+    // ancestor (catching symlinked intermediate parents for newly created paths).
+    let mut probe = path.as_path();
+    loop {
+        if probe.exists() || probe.symlink_metadata().is_ok() {
+            let resolved = std::fs::canonicalize(probe).map_err(|error| {
+                PluginError::InvalidInput(format!("project path cannot be resolved: {error}"))
+            })?;
+            ensure_resolved(&resolved, root)?;
+            break;
+        }
+        let Some(parent) = probe.parent() else {
+            return Err(PluginError::InvalidInput("project path is unsafe".into()));
+        };
+        probe = parent;
     }
     Ok(path)
 }

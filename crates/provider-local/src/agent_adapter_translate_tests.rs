@@ -2,7 +2,7 @@ use super::*;
 use crate::llm::{AssistantTurn, LlmError, ProviderFailureContext};
 
 fn recoverable(category: agent_core::recovery::ProviderIncidentCategory) -> LlmError {
-    LlmError::Recoverable(ProviderFailureContext {
+    LlmError::Recoverable(Box::new(ProviderFailureContext {
         category,
         message: "provider interrupted".into(),
         model: "test-model".into(),
@@ -20,7 +20,7 @@ fn recoverable(category: agent_core::recovery::ProviderIncidentCategory) -> LlmE
         output_started: false,
         request_started_at_ms: 1,
         observed_at_ms: 2,
-    })
+    }))
 }
 
 fn turn(text: &str, reasoning: &str) -> AssistantTurn {

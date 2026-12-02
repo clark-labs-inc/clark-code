@@ -509,8 +509,9 @@ impl ComputerBackend for SimulatedComputerBackend {
 }
 
 fn fill(rgba: &mut [u8], color: [u8; 4]) {
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&color);
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    for pixel in pixels {
+        *pixel = color;
     }
 }
 

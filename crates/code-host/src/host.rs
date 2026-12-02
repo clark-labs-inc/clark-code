@@ -388,9 +388,19 @@ async fn scan_next_sequence(root: &Path) -> Result<u64, HostError> {
         Err(error) => return Err(error.into()),
     };
     let mut next = 0;
-    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
-        let record: TrajectoryRecord = serde_json::from_str(line)?;
-        next = next.max(record.sequence.saturating_add(1));
+    let lines: Vec<&str> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    for (index, line) in lines.iter().enumerate() {
+        match serde_json::from_str::<TrajectoryRecord>(line) {
+            Ok(record) => next = next.max(record.sequence.saturating_add(1)),
+            Err(_) if index + 1 == lines.len() => {
+                // Tolerate a truncated trailing line left by an abrupt crash
+                // rather than permanently bricking every future host invocation.
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(next)
 }

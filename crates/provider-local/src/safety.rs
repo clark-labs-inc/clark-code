@@ -256,13 +256,21 @@ pub fn classify_command(command: &str) -> Classification {
         }
     }
 
-    // Command substitution / backticks can hide an entirely different command
-    // inside an otherwise-benign line (`echo $(rm -rf ~/x)`), and `split_segments`
-    // doesn't descend into them. We can't see inside, so keep the line out of
-    // `Safe` — it must at least prompt (in auto mode) instead of auto-running as
-    // if it were the harmless outer program.
-    if worst.risk < CommandRisk::Caution && (lower.contains("$(") || lower.contains('`')) {
+    // Command / process substitution can hide an entirely different command
+    // inside an otherwise-benign line (`echo $(rm -rf ~/x)`, `cat <(rm -rf x)`),
+    // and `split_segments` doesn't descend into them. Keep the line out of `Safe`.
+    if worst.risk < CommandRisk::Caution
+        && (lower.contains("$(")
+            || lower.contains('`')
+            || lower.contains("<(")
+            || lower.contains(">("))
+    {
         worst = Classification::new(CommandRisk::Caution, "contains command substitution");
+    }
+    // Output redirection writes files (`echo x > ~/.zshrc`). Strip harmless
+    // fd-merge and `/dev/null` sinks first, then keep remaining `>` out of `Safe`.
+    if worst.risk < CommandRisk::Caution && has_file_redirection(command) {
+        worst = Classification::new(CommandRisk::Caution, "redirects output to a file");
     }
     worst
 }
@@ -273,7 +281,7 @@ fn classify_segment(segment: &str) -> Classification {
     let Some(first) = tokens.first() else {
         return Classification::safe();
     };
-    let normalized_program = program(first).to_ascii_lowercase();
+    let normalized_program = normalized_program_token(first);
     let prog = normalized_program.as_str();
     let flags: String = tokens
         .iter()
@@ -436,11 +444,9 @@ fn git_subcommand_index(tokens: &[&str]) -> Option<usize> {
 }
 
 fn normalized_program_token(token: &str) -> String {
-    program(
-        token.trim_matches(|character: char| {
-            matches!(character, '\'' | '"' | '(' | ')' | '$' | '`')
-        }),
-    )
+    program(token.trim_matches(|character: char| {
+        matches!(character, '\'' | '"' | '(' | ')' | '$' | '`' | '\\')
+    }))
     .to_ascii_lowercase()
 }
 
@@ -546,8 +552,11 @@ fn contains_root_target(lower: &str) -> bool {
 
 fn is_root_destroyer(lower: &str) -> bool {
     // rm with recursive+force (in any flag order, incl. combined like -rf) at a
-    // root/home/wildcard target.
-    let has_rm = lower.split_whitespace().any(|t| program(t) == "rm");
+    // root/home/wildcard target. Normalize quotes/backslashes so `'rm'` / `\rm`
+    // cannot slip past the Blocked floor.
+    let has_rm = lower
+        .split_whitespace()
+        .any(|t| normalized_program_token(t) == "rm");
     if !has_rm {
         return false;
     }
@@ -714,24 +723,78 @@ const READONLY_INSPECT: &[&str] = &[
 /// (which admits build tools and writers like `tee`): every segment must be a
 /// pure inspection program, nothing may redirect output to a file, and nothing
 /// may hide a command in substitution.
+/// Strip harmless `2>&1` / `/dev/null` redirections at token boundaries so
+/// paths like `>/dev/null.evil` are never mistaken for `/dev/null`.
+fn strip_harmless_redirections(command: &str) -> String {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if matches!(
+            tok,
+            "2>&1" | "1>&2" | "2>/dev/null" | ">/dev/null" | "1>/dev/null" | "&>/dev/null"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if matches!(tok, ">" | "1>" | "2>" | "&>") && tokens.get(idx + 1) == Some(&"/dev/null") {
+            idx += 2;
+            continue;
+        }
+        kept.push(tok);
+        idx += 1;
+    }
+    kept.join(" ")
+}
+
+fn has_file_redirection(command: &str) -> bool {
+    let stripped = strip_harmless_redirections(command);
+    // Ignore `>` inside quoted string arguments while catching unquoted `>`/`>>`.
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in stripped.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch == '>' {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_read_only_command(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;
     }
-    // Substitution can hide any command inside a benign-looking line, and
-    // segments don't descend into it.
-    if trimmed.contains("$(") || trimmed.contains('`') {
+    // Command or process substitution can hide any command inside a
+    // benign-looking line, and segments don't descend into it.
+    if trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
+    {
         return false;
     }
-    // Output redirection writes files. Strip the harmless stderr-silencing
-    // forms first, then reject any `>` that remains.
-    let stripped = trimmed
-        .replace("2>&1", "")
-        .replace("2>/dev/null", "")
-        .replace("2> /dev/null", "")
-        .replace(">/dev/null", "")
-        .replace("> /dev/null", "");
+    // Output redirection writes files. Strip harmless stderr/dev-null sinks at
+    // token boundaries, then reject any `>` that remains.
+    let stripped = strip_harmless_redirections(trimmed);
     if stripped.contains('>') {
         return false;
     }

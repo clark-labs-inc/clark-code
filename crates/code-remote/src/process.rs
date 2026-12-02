@@ -646,7 +646,8 @@ async fn deliver_response(pending_map: &Pending, request_id: String, response: R
                     request.next_sequence
                 ));
                 drop(pending);
-                let _ = request.frames.send(Err(error)).await;
+                let _ =
+                    tokio::time::timeout(BACKPRESSURE_GRACE, request.frames.send(Err(error))).await;
                 return;
             }
             request.next_sequence = request.next_sequence.saturating_add(1);
@@ -661,10 +662,13 @@ async fn deliver_response(pending_map: &Pending, request_id: String, response: R
                 .remove(&request_id)
                 .expect("pending request existed");
             drop(pending);
-            let _ = request
-                .frames
-                .send(Ok(RemoteWorkerFrame::Terminal(terminal)))
-                .await;
+            let _ = tokio::time::timeout(
+                BACKPRESSURE_GRACE,
+                request
+                    .frames
+                    .send(Ok(RemoteWorkerFrame::Terminal(terminal))),
+            )
+            .await;
             return;
         }
     };
@@ -706,10 +710,19 @@ async fn deliver_response(pending_map: &Pending, request_id: String, response: R
 }
 
 async fn drain_stderr(mut stderr: tokio::process::ChildStderr, store: Arc<Mutex<Vec<u8>>>) {
-    let mut bytes = Vec::new();
-    let _ = stderr.read_to_end(&mut bytes).await;
-    bytes.truncate(STDERR_LIMIT_BYTES);
-    *store.lock().await = bytes;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut guard = store.lock().await;
+                if guard.len() < STDERR_LIMIT_BYTES {
+                    let remaining = STDERR_LIMIT_BYTES - guard.len();
+                    guard.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Error)]

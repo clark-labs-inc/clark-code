@@ -130,10 +130,10 @@ impl WireSandboxPolicy {
 
 fn capability_sid_for_key(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
-    let authorities = digest[..16]
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four-byte SID authority")))
-        .map(|value| value.to_string())
+    let (chunks, _) = digest[..16].as_chunks::<4>();
+    let authorities = chunks
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk).to_string())
         .collect::<Vec<_>>()
         .join("-");
     format!("S-1-5-21-{authorities}")
@@ -529,10 +529,8 @@ mod utf16_bytes {
                 "UTF-16 byte string has odd length",
             ));
         }
-        Ok(bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect())
+        let (pairs, _) = bytes.as_chunks::<2>();
+        Ok(pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect())
     }
 }
 

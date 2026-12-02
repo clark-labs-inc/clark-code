@@ -55,6 +55,7 @@ export function useCloudComposerDraft({
   const syncedTextRef = useRef("");
   const revRef = useRef(0);
   const inflightPromiseRef = useRef<Promise<void> | null>(null);
+  const inflightGenerationRef = useRef<number | null>(null);
   const conflictPausedRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onHydrateRef = useRef(onHydrate);
@@ -68,8 +69,11 @@ export function useCloudComposerDraft({
     if (!config || !readyRef.current || conflictPausedRef.current) {
       return Promise.resolve();
     }
-    if (inflightPromiseRef.current) return inflightPromiseRef.current;
-    const syncPromise = (async () => {
+    if (inflightPromiseRef.current && inflightGenerationRef.current === config.generation) {
+      return inflightPromiseRef.current;
+    }
+    let syncPromise: Promise<void> | null = null;
+    syncPromise = (async () => {
       try {
         while (
           configRef.current?.generation === config.generation
@@ -115,10 +119,14 @@ export function useCloudComposerDraft({
       } catch {
         if (configRef.current?.generation === config.generation) setStatus("offline");
       } finally {
-        inflightPromiseRef.current = null;
+        if (inflightPromiseRef.current === syncPromise) {
+          inflightPromiseRef.current = null;
+          inflightGenerationRef.current = null;
+        }
       }
     })();
     inflightPromiseRef.current = syncPromise;
+    inflightGenerationRef.current = config.generation;
     return syncPromise;
   }, []);
 

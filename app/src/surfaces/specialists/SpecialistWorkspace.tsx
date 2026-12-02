@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
@@ -133,7 +133,10 @@ export function SpecialistWorkspace({
     setContext({ organizationId, workspaceId: undefined, repositoryId: undefined });
   }, [setContext]);
 
+  const loadSequenceRef = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSequenceRef.current;
+    const isStale = () => loadSequenceRef.current !== seq;
     // Security uses ordinary task access and tools, without a cloud projection.
     if (active === "security") {
       clearSensitiveData();
@@ -159,6 +162,7 @@ export function SpecialistWorkspace({
     let entitlementVerified = false;
     try {
       const orgs = (await specialistOrganizations(credentials)).filter((organization) => organization.status === "active");
+      if (isStale()) return;
       if (
         boundContext?.kind === active
         && boundContext.organizationId
@@ -177,6 +181,7 @@ export function SpecialistWorkspace({
         return;
       }
       const entitlement = await specialistEntitlement(credentials, active, organization.id);
+      if (isStale()) return;
       if (!entitlement.allowed) {
         clearSensitiveData();
         setServerAccess(entitlement.state);
@@ -202,6 +207,7 @@ export function SpecialistWorkspace({
             organization.id,
           ),
         ]);
+        if (isStale()) return;
         if (overviewResult.status === "rejected" && artifactsResult.status === "rejected") {
           throw overviewResult.reason;
         }
@@ -220,12 +226,13 @@ export function SpecialistWorkspace({
         throw new Error(`No data adapter is registered for specialist ${active}`);
       }
     } catch (cause) {
+      if (isStale()) return;
       setProjectionWarning(null);
       setServerAccess(specialistAccessAfterLoadFailure(entitlementVerified));
       clearSensitiveData();
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (!isStale()) setLoading(false);
     }
   }, [
     active,

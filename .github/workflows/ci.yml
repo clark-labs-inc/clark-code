@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -57,7 +58,9 @@ jobs:
       - name: Install Linux workspace dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            mold \
             libdbus-1-dev \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
@@ -69,6 +72,10 @@ jobs:
       - name: Clippy core and providers
         run: cargo clippy -p research-tree -p agent-core -p provider-acp -p provider-local -p provider-remote-worker -p code-host -p code-worker -p code-remote -p devbridge --all-targets -- -D warnings
       - name: Test every deterministic Rust workspace contract
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: >-
           cargo nextest run
           --workspace
@@ -174,14 +181,29 @@ jobs:
         with:
           version: 0.14.2
           cache-key-prefix: clark-code-tauri-${{ matrix.os }}
-      - name: Install pinned cargo-nextest
+      - name: Restore the exact cargo-nextest executable
         if: matrix.os != 'windows-2022'
+        id: cargo-nextest-tauri-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-0.9.143
+          path: ~/.cargo/bin/cargo-nextest
+      - name: Install pinned cargo-nextest
+        if: matrix.os != 'windows-2022' && steps.cargo-nextest-tauri-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-nextest --version 0.9.143 --locked
+      - name: Cache the exact cargo-nextest executable
+        if: matrix.os != 'windows-2022' && steps.cargo-nextest-tauri-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-0.9.143
+          path: ~/.cargo/bin/cargo-nextest
       - name: Install Linux deps
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y --no-install-recommends clang mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - name: Build app (no bundle on CI)
         run: cargo build -p desktop-foundation
       - name: Test native prompt and persistence contracts
@@ -240,6 +262,7 @@ jobs:
 
   tauri-linker-benchmark:
     name: Tauri Linux linker benchmark (${{ matrix.linker }})
+    if: github.event_name == 'workflow_dispatch'
     continue-on-error: true
     strategy:
       fail-fast: false

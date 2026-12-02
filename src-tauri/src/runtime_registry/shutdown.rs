@@ -29,7 +29,11 @@ impl RuntimeRegistry {
         };
 
         for (_, entry) in sessions {
-            let mut live = entry.lock().await;
+            let Ok(mut live) = tokio::time::timeout(Duration::from_secs(2), entry.lock()).await
+            else {
+                tracing::warn!("timed out acquiring session lock during app exit");
+                continue;
+            };
             live.closing = true;
             let session_id = live.session.id.clone();
             match tokio::time::timeout(
@@ -48,8 +52,14 @@ impl RuntimeRegistry {
             }
         }
         for (_, runtime) in workers {
-            if let Err(error) = runtime.worker.disconnect().await {
-                tracing::warn!(%error, "remote worker shutdown failed during app exit");
+            match tokio::time::timeout(Duration::from_secs(5), runtime.worker.disconnect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "remote worker shutdown failed during app exit");
+                }
+                Err(_) => {
+                    tracing::warn!("remote worker shutdown timed out during app exit");
+                }
             }
         }
         receipt

@@ -19,15 +19,16 @@ pub fn classify_provider_access_failure(
     message: &str,
 ) -> Option<RunFailureKind> {
     let lower = message.to_ascii_lowercase();
+    let numeric_status_fallback = status.is_none();
     if status == Some(429)
-        || contains_status_code(&lower, "429")
+        || (numeric_status_fallback && contains_status_code(&lower, "429"))
         || lower.contains("rate limit")
         || lower.contains("too many requests")
     {
         return Some(RunFailureKind::RateLimited);
     }
     if status == Some(402)
-        || contains_status_code(&lower, "402")
+        || (numeric_status_fallback && contains_status_code(&lower, "402"))
         || lower.contains("payment required")
         || lower.contains("insufficient_credit")
         || lower.contains("insufficient credit")
@@ -39,8 +40,8 @@ pub fn classify_provider_access_failure(
         return Some(RunFailureKind::InsufficientCredits);
     }
     if matches!(status, Some(401 | 403))
-        || contains_status_code(&lower, "401")
-        || contains_status_code(&lower, "403")
+        || (numeric_status_fallback
+            && (contains_status_code(&lower, "401") || contains_status_code(&lower, "403")))
         || lower.contains("api key")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")

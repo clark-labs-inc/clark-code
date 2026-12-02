@@ -29,7 +29,7 @@ fn parse_service_arguments(
     }
     let mut socket_path = None;
     let mut data_dir = None;
-    for pair in arguments.chunks_exact(2) {
+    for pair in arguments.as_chunks::<2>().0 {
         match pair[0].as_str() {
             "--socket" if socket_path.is_none() => {
                 socket_path = Some(std::path::PathBuf::from(&pair[1]));

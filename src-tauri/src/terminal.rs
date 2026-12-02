@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 /// One live PTY: the master end (for resize), a writer (for keystrokes), and the
 /// child shell (so we can kill it on close).
 struct Session {
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     _process_fence: exec_core::ProcessFence,
@@ -118,7 +118,7 @@ pub fn terminal_open(
     map.insert(
         id,
         Session {
-            writer,
+            writer: Arc::new(Mutex::new(writer)),
             master: pair.master,
             child,
             _process_fence: process_fence,
@@ -133,13 +133,16 @@ pub fn terminal_write(
     id: String,
     data: String,
 ) -> Result<(), String> {
-    let mut map = terminals.0.lock().unwrap();
-    let session = map.get_mut(&id).ok_or("no such terminal")?;
-    session
-        .writer
+    let writer = {
+        let map = terminals.0.lock().unwrap();
+        let session = map.get(&id).ok_or("no such terminal")?;
+        Arc::clone(&session.writer)
+    };
+    let mut writer = writer.lock().unwrap();
+    writer
         .write_all(data.as_bytes())
         .map_err(|e| e.to_string())?;
-    session.writer.flush().map_err(|e| e.to_string())
+    writer.flush().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

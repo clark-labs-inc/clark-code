@@ -40,7 +40,7 @@ pub(super) fn map_loop_error_with_completion_state(
     // run, any failure of that delivery-only request (empty output, malformed
     // tool choice, rate limit, or transport loss) cannot undo completed work.
     // External effects still keep their independent verification obligation.
-    if goal_completed {
+    if goal_completed && mapped.status != RunStatus::Cancelled {
         if !unresolved_effects.is_empty() {
             return MappedLoopError::verification_incomplete(unresolved_effects);
         }

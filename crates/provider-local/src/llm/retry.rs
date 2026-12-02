@@ -264,11 +264,11 @@ impl LlmClient {
                     }
                 }
                 Err(AttemptError::RateLimited(failure)) => {
-                    return Err(LlmError::Recoverable(self.failure_context(
+                    return Err(LlmError::Recoverable(Box::new(self.failure_context(
                         &failure,
                         &retry,
                         &request_model,
-                    )));
+                    ))));
                 }
                 Err(AttemptError::Transient(failure))
                     if failure.retry_safe
@@ -294,11 +294,11 @@ impl LlmClient {
                     }
                 }
                 Err(AttemptError::Transient(failure)) => {
-                    return Err(LlmError::Recoverable(self.failure_context(
+                    return Err(LlmError::Recoverable(Box::new(self.failure_context(
                         &failure,
                         &retry,
                         &request_model,
-                    )));
+                    ))));
                 }
                 Err(AttemptError::PlatformKeyRejected(_message))
                     if retry.auth_retries < MAX_AUTH_RETRIES =>
@@ -510,7 +510,23 @@ impl LlmClient {
                 next = stream.next() => next,
             };
             match next {
-                None => break,
+                None => {
+                    if !buffer.is_empty() {
+                        buffer.push(b'\n');
+                        drain_lines(
+                            &mut buffer,
+                            &mut accumulator,
+                            &mut |delta| text_guard.borrow_mut().push(delta),
+                            &mut |delta| reasoning_guard.borrow_mut().push(delta),
+                            &mut |delta| {
+                                reasoning_guard.borrow_mut().flush();
+                                text_guard.borrow_mut().flush();
+                                on_tool_call(delta);
+                            },
+                        );
+                    }
+                    break;
+                }
                 Some(Err(error)) => {
                     return Err(AttemptError::Transient(RetryableFailure {
                         category: if error.is_timeout() {

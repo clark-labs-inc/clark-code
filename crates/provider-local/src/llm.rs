@@ -312,7 +312,7 @@ pub enum LlmError {
     /// The provider rejected the request because its context was too large.
     ContextOverflow(String),
     /// A retryable provider failure with presentation-safe structured context.
-    Recoverable(ProviderFailureContext),
+    Recoverable(Box<ProviderFailureContext>),
 }
 
 impl LlmError {

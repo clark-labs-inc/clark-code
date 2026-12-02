@@ -187,19 +187,19 @@ impl TrajectoryOutbox {
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                ON CONFLICT(owner_key, conversation_id) DO UPDATE SET
                  metadata_json = excluded.metadata_json,
-                 base_snapshot_json = CASE WHEN NOT EXISTS (
+                 base_snapshot_json = CASE WHEN journal_conversation.snapshot_pending = 0 AND NOT EXISTS (
                    SELECT 1 FROM trajectory_outbox
                    WHERE owner_key = excluded.owner_key AND conversation_id = excluded.conversation_id
                  ) THEN excluded.base_snapshot_json ELSE journal_conversation.base_snapshot_json END,
-                 base_rev = CASE WHEN NOT EXISTS (
+                 base_rev = CASE WHEN journal_conversation.snapshot_pending = 0 AND NOT EXISTS (
                    SELECT 1 FROM trajectory_outbox
                    WHERE owner_key = excluded.owner_key AND conversation_id = excluded.conversation_id
                  ) THEN excluded.base_rev ELSE journal_conversation.base_rev END,
-                 checkpoint_seq = CASE WHEN NOT EXISTS (
+                 checkpoint_seq = CASE WHEN journal_conversation.snapshot_pending = 0 AND NOT EXISTS (
                    SELECT 1 FROM trajectory_outbox
                    WHERE owner_key = excluded.owner_key AND conversation_id = excluded.conversation_id
                  ) THEN excluded.checkpoint_seq ELSE journal_conversation.checkpoint_seq END,
-                 local_live = CASE WHEN NOT EXISTS (
+                 local_live = CASE WHEN journal_conversation.snapshot_pending = 0 AND NOT EXISTS (
                    SELECT 1 FROM trajectory_outbox
                    WHERE owner_key = excluded.owner_key AND conversation_id = excluded.conversation_id
                  ) THEN excluded.local_live ELSE journal_conversation.local_live END"#,

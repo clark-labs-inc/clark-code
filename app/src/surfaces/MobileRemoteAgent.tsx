@@ -76,12 +76,17 @@ async function sendRemotePrompt(
   }
   // `send` owns the queue/busy semantics but normally consumes the visible
   // composer attachments. Stage only the remote batch for that synchronous
-  // handoff, then immediately restore anything the desktop user was composing.
+  // handoff, then immediately restore only the desktop user's own attachments
+  // (never leaking unconsumed remote attachments into the visible composer).
   const preserved = useSessionStore.getState().attachments;
+  const remoteIds = new Set(attachments.map((item) => item.id));
   useSessionStore.setState({ attachments });
   const submission = useSessionStore.getState().send(text);
   useSessionStore.setState((current) => ({
-    attachments: [...preserved, ...current.attachments],
+    attachments: [
+      ...preserved,
+      ...current.attachments.filter((item) => !remoteIds.has(item.id)),
+    ],
   }));
   const outcome = await submission;
   if (outcome.kind !== "started") {

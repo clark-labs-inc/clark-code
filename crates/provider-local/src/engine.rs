@@ -476,7 +476,7 @@ pub(crate) async fn run_turn(tc: TurnContext, tx: Sender<AgentEvent>, run: RunId
                     .unwrap_or(usage_before);
                 let (next, goal_state) = {
                     let mut session = tc.session.lock().await;
-                    let dormant = session.goal.as_ref().is_some_and(&is_completed_before_run);
+                    let dormant = session.goal.as_ref().is_some_and(is_completed_before_run);
                     let plan_mode = session.planning.plan_mode();
                     let next = match session.goal.as_mut() {
                         Some(_) if dormant => None,

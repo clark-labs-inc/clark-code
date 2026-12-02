@@ -45,6 +45,7 @@ enum Backend {
         executor: Arc<dyn Executor>,
         process_id: String,
         cursor: Arc<AtomicU64>,
+        poll_lock: Arc<tokio::sync::Mutex<()>>,
     },
 }
 
@@ -151,6 +152,7 @@ impl BackgroundTasks {
                 executor,
                 process_id,
                 cursor: Arc::new(AtomicU64::new(0)),
+                poll_lock: Arc::new(tokio::sync::Mutex::new(())),
             }
         };
 
@@ -198,10 +200,12 @@ impl BackgroundTasks {
                     executor,
                     process_id,
                     cursor,
+                    poll_lock,
                 } if entry.exit_code.lock().unwrap().is_none() => Some((
                     executor.clone(),
                     process_id.clone(),
                     cursor.clone(),
+                    poll_lock.clone(),
                     entry.output.clone(),
                     entry.exit_code.clone(),
                     entry.error.clone(),
@@ -209,33 +213,37 @@ impl BackgroundTasks {
                 _ => None,
             }
         };
-        if let Some((executor, process_id, cursor, output, exit_code, error)) = remote {
-            let after = cursor.load(Ordering::SeqCst);
-            match executor.background_status(&process_id, after).await {
-                Ok(status) => {
-                    {
-                        let mut buffer = output.lock().unwrap();
-                        for chunk in status.output {
-                            buffer.append(&chunk.data);
+        if let Some((executor, process_id, cursor, poll_lock, output, exit_code, error)) = remote {
+            let _poll_guard = poll_lock.lock().await;
+            if exit_code.lock().unwrap().is_none() {
+                let after = cursor.load(Ordering::SeqCst);
+                match executor.background_status(&process_id, after).await {
+                    Ok(status) => {
+                        {
+                            let mut buffer = output.lock().unwrap();
+                            for chunk in status.output {
+                                buffer.append(&chunk.data);
+                            }
+                        }
+                        cursor.store(status.cursor, Ordering::SeqCst);
+                        if status.truncated {
+                            *error.lock().unwrap() = Some(
+                                "remote background output exceeded the host retention boundary; complete output is unavailable"
+                                    .into(),
+                            );
+                        } else {
+                            *error.lock().unwrap() = status.error;
+                        }
+                        if let Some(code) = status.exit_code {
+                            *exit_code.lock().unwrap() = Some(code);
                         }
                     }
-                    cursor.store(status.cursor, Ordering::SeqCst);
-                    if status.truncated {
-                        *error.lock().unwrap() = Some(
-                            "remote background output exceeded the host retention boundary; complete output is unavailable"
-                                .into(),
-                        );
+                    Err(failure) => {
+                        // Record the transient poll failure without marking the
+                        // remote process permanently exited so subsequent polls
+                        // can recover once the transport stabilizes.
+                        *error.lock().unwrap() = Some(failure);
                     }
-                    if let Some(code) = status.exit_code {
-                        *exit_code.lock().unwrap() = Some(code);
-                    }
-                    if status.error.is_some() {
-                        *error.lock().unwrap() = status.error;
-                    }
-                }
-                Err(failure) => {
-                    *error.lock().unwrap() = Some(failure);
-                    *exit_code.lock().unwrap() = Some(None);
                 }
             }
         }

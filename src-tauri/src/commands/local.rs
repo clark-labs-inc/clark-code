@@ -399,7 +399,7 @@ fn open_command(path: &str, reveal: bool) -> std::process::Command {
     if reveal {
         c.arg("-R");
     }
-    c.arg(path);
+    c.arg("--").arg(path);
     c
 }
 
@@ -506,12 +506,12 @@ fn open_command(path: &str, reveal: bool) -> std::process::Command {
         c
     } else {
         let mut c = std::process::Command::new("powershell.exe");
+        c.env("CLARK_OPEN_TARGET", path);
         c.args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "& { param($target) Start-Process -FilePath $target }",
-            path,
+            "Start-Process -FilePath $env:CLARK_OPEN_TARGET",
         ]);
         c
     }

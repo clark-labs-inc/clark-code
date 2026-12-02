@@ -642,8 +642,18 @@ pub fn apply(snapshot: &mut Snapshot, event: &AgentEvent) {
                 .iter_mut()
                 .find(|a| same_artifact_identity(a, artifact))
             {
+                let old_id = existing.id.clone();
                 // Update in place (e.g. URL filled in after publish).
                 *existing = artifact.clone();
+                if old_id != artifact.id {
+                    for item in &mut snapshot.timeline {
+                        if let TimelineItem::Artifact { id } = item {
+                            if *id == old_id {
+                                *id = artifact.id.clone();
+                            }
+                        }
+                    }
+                }
             } else {
                 snapshot.artifacts.push(artifact.clone());
                 snapshot.timeline.push(TimelineItem::Artifact {
@@ -800,6 +810,8 @@ fn settle_run_tool_calls(snapshot: &mut Snapshot, run: &RunId, status: RunStatus
         if let Some(call) = snapshot.tool_calls.get_mut(&id) {
             if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
                 call.status = settled;
+                call.streamed_input.clear();
+                call.streamed_input.shrink_to_fit();
             }
         }
     }

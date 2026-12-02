@@ -409,6 +409,9 @@ async fn ssh_output(host: &str, remote_command: &str) -> Result<Vec<u8>, String>
     if host.is_empty() {
         return Err("SSH host is required".into());
     }
+    if host.starts_with('-') || host.chars().any(char::is_whitespace) {
+        return Err(format!("invalid SSH host: {host}"));
+    }
     let mut command = background_command("ssh");
     command
         .args([
@@ -419,6 +422,7 @@ async fn ssh_output(host: &str, remote_command: &str) -> Result<Vec<u8>, String>
             "BatchMode=yes",
             "-o",
             &format!("ConnectTimeout={SSH_CONNECT_TIMEOUT}"),
+            "--",
             host,
             remote_command,
         ])

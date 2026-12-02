@@ -55,7 +55,9 @@ pub fn run_elevated_enrollment(
 }
 
 fn decode_requests(args: &[OsString]) -> Result<Vec<WindowsSetupRequest>, String> {
-    args.chunks_exact(2)
+    args.as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let encoded = pair[1]
                 .to_str()
@@ -71,12 +73,16 @@ fn validate_args(args: &[OsString]) -> Result<String, String> {
     if args.is_empty()
         || !args.len().is_multiple_of(2)
         || args.len() / 2 > MAX_SETUP_REQUESTS
-        || args.chunks_exact(2).any(|pair| pair[0] != "--request-b64")
+        || args
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] != "--request-b64")
     {
         return Err("Windows sandbox setup action has an invalid argument shape".into());
     }
     let mut parameters = String::new();
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         let encoded = pair[1]
             .to_str()
             .ok_or_else(|| "Windows sandbox setup request is not Unicode".to_string())?;

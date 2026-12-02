@@ -97,15 +97,30 @@ function TerminalInstance({ id, cwd, active }: { id: string; cwd?: string; activ
     }
 
     void openTerminal(id, cwd || undefined, term.cols, term.rows).then(async () => {
-      if (disposed) return;
+      if (disposed) {
+        void closeTerminal(id);
+        return;
+      }
       ptyOpened = true;
       void resizeTerminal(id, term.cols, term.rows);
-      unlisten.push(await onTerminalData(id, (bytes) => term.write(bytes)));
-      unlisten.push(
-        await onTerminalExit(id, () =>
-          term.write("\r\n\x1b[2m[process exited — close this tab or open a new one]\x1b[0m\r\n"),
-        ),
-      );
+      const unlistenData = await onTerminalData(id, (bytes) => {
+        if (!disposed) term.write(bytes);
+      });
+      if (disposed) {
+        unlistenData();
+        return;
+      }
+      unlisten.push(unlistenData);
+      const unlistenExit = await onTerminalExit(id, () => {
+        if (!disposed) {
+          term.write("\r\n\x1b[2m[process exited — close this tab or open a new one]\x1b[0m\r\n");
+        }
+      });
+      if (disposed) {
+        unlistenExit();
+        return;
+      }
+      unlisten.push(unlistenExit);
     });
 
     const dataSub = term.onData((d) => void writeTerminal(id, d));

@@ -69,13 +69,18 @@ export function PermissionGate({ req }: { req: PermissionRequest }) {
   const isShell = req.risk === "safe" || req.risk === "caution" || req.risk === "danger" || boundary;
   const onPick = (option: PermissionOption) => {
     if (picked) return;
-    if (option.kind === "allow_always" && isShell && req.detail) {
-      allowCommand(project, req.detail, accountScope);
-    }
+    const targetSessionId = useSessionStore.getState().session?.id;
     setPicked(option.id);
     resolve(option.id)
       .then(() => {
-        if (req.risk === "plan_entry" && option.kind.startsWith("allow")) {
+        if (option.kind === "allow_always" && isShell && req.detail) {
+          allowCommand(project, req.detail, accountScope);
+        }
+        if (
+          req.risk === "plan_entry"
+          && option.kind.startsWith("allow")
+          && (!targetSessionId || useSessionStore.getState().session?.id === targetSessionId)
+        ) {
           setCollaborationMode("plan");
         }
       })

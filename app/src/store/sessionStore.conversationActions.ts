@@ -370,7 +370,11 @@ export function createConversationActions(set: SessionSet, get: SessionGet): Con
               const created = await bridge.createManagedWorktree(localSessionPath, {
                 base: get().managedWorktreeBase,
               });
-              if (epochStale(epoch)) return;
+              if (epochStale(epoch)) {
+                set({ worktreePreparing: false });
+                void bridge.cleanupManagedWorktree?.(localSessionPath, created.id).catch(() => {});
+                return;
+              }
               localSessionPath = created.path;
               set({
                 pendingManagedWorktreePath: created.path,
@@ -819,7 +823,7 @@ export function createConversationActions(set: SessionSet, get: SessionGet): Con
 
       // A remote conversation reconnects its host (matched by SSH destination);
       // the saved host must still exist on this device.
-      const wantRemote = isLocal && !!openingMeta?.remoteHost;
+      const wantRemote = isProjectProvider && !!openingMeta?.remoteHost;
       let requestedProjectRoot = conversationProjectRoot(
         openingMeta?.project,
         localSettings.cwd,

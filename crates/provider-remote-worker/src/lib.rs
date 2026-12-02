@@ -310,11 +310,18 @@ impl Provider for RemoteWorkerProvider {
                     }
                     Ok(RemoteWorkerFrame::Terminal(Response::Error { code, message, .. })) => {
                         terminal = true;
-                        if code == "cancelled" {
-                            emit_cancelled(&tx, &public_run).await;
-                        } else {
-                            emit_failure(&tx, &public_run, &format!("worker {code}: {message}"))
+                        if !finished {
+                            if code == "cancelled" {
+                                emit_cancelled(&tx, &public_run).await;
+                            } else {
+                                emit_failure(
+                                    &tx,
+                                    &public_run,
+                                    &format!("worker {code}: {message}"),
+                                )
                                 .await;
+                            }
+                            finished = true;
                         }
                         break;
                     }
@@ -513,15 +520,17 @@ fn remap_event(event: &mut AgentEvent, run: &RunId, session: &SessionId) {
 /// does not propagate over SSH. Without this the worker-side run stays parked
 /// forever (e.g. holding the session's armed permission request).
 async fn abandon_run(worker: &dyn WorkerClient, request_id: &str) {
-    let _ = worker
-        .request(Request {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        worker.request(Request {
             schema_version: PROTOCOL_VERSION,
             request_id: format!("cancel-{}", uuid::Uuid::new_v4().simple()),
             command: RequestCommand::Cancel {
                 target_request_id: request_id.to_string(),
             },
-        })
-        .await;
+        }),
+    )
+    .await;
 }
 
 async fn emit_failure(tx: &async_channel::Sender<AgentEvent>, run: &RunId, message: &str) {

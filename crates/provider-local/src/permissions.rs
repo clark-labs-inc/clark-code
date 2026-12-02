@@ -276,25 +276,33 @@ impl PermissionGate {
         let is_plan_gate = tool_name == "enter_plan_mode";
         let is_one_off = scope.is_some_and(|scope| !scope.remember);
         if !is_plan_gate && !is_one_off {
-            if self.command_preapproved(tool_name, info).await {
-                return PermissionWaitOutcome::Resolved(Decision::AllowOnce.into());
-            }
-            match self
-                .session
-                .lock()
-                .await
-                .policy
-                .get(policy_key(tool_name, scope))
-                .copied()
-                .unwrap_or(PermissionMode::Ask)
-            {
-                PermissionMode::Allow => {
-                    return PermissionWaitOutcome::Resolved(Decision::AllowOnce.into())
+            let fast_decision = if self.command_preapproved(tool_name, info).await {
+                Some(Decision::AllowOnce)
+            } else {
+                match self
+                    .session
+                    .lock()
+                    .await
+                    .policy
+                    .get(policy_key(tool_name, scope))
+                    .copied()
+                    .unwrap_or(PermissionMode::Ask)
+                {
+                    PermissionMode::Allow => Some(Decision::AllowOnce),
+                    PermissionMode::Deny => Some(Decision::RejectOnce),
+                    PermissionMode::Ask => None,
                 }
-                PermissionMode::Deny => {
-                    return PermissionWaitOutcome::Resolved(Decision::RejectOnce.into())
+            };
+            if let Some(decision) = fast_decision {
+                if let Err(message) = executor
+                    .permission_decision(args, tool_permission_decision(decision), context)
+                    .await
+                {
+                    return PermissionWaitOutcome::Failed(format!(
+                        "permission authorization failed for `{tool_name}`: {message}"
+                    ));
                 }
-                PermissionMode::Ask => {}
+                return PermissionWaitOutcome::Resolved(decision.into());
             }
         }
 

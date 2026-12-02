@@ -87,12 +87,19 @@ pub async fn serve_stdio(
         let request_id = request.request_id.clone();
         let shutdown = matches!(request.command, RequestCommand::Shutdown);
         let ping = matches!(&request.command, RequestCommand::Ping);
-        // Ping answers without a permit, like Shutdown. A saturated worker is
-        // mid-work by definition, and health checks exist to be answered at
-        // exactly that moment — refusing them with `busy` made the desktop
-        // classify a fully loaded worker as dead, replace it, and cancel every
-        // invocation it was busy with.
-        let permit = if shutdown || ping {
+        let control_bypass = shutdown
+            || ping
+            || matches!(&request.command, RequestCommand::Cancel { .. })
+            || matches!(
+                &request.command,
+                RequestCommand::Invoke { operation, .. } if operation == "session.respond"
+            );
+        // Control plane operations (Shutdown, Ping, Cancel, session.respond)
+        // must answer without waiting for a worker concurrency permit. When
+        // every slot is occupied by active runs (e.g. awaiting permission
+        // answers), refusing Cancel or session.respond with `busy` deadlocks
+        // the worker because those are the very calls that free permits.
+        let permit = if control_bypass {
             None
         } else {
             match permits.clone().try_acquire_owned() {
