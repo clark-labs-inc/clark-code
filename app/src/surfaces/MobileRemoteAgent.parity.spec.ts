@@ -14,6 +14,7 @@ import {
   compactConversation,
   editAndResend,
   resolvePermission,
+  setApprovalPolicy,
   steerRun,
 } from "./MobileRemoteAgent";
 
@@ -48,6 +49,7 @@ function bridgeStub(): CoreBridge {
     cancel: vi.fn(async () => {}),
     compact: vi.fn(async () => {}),
     respond: vi.fn(async () => {}),
+    setMode: vi.fn(async () => {}),
     steer: vi.fn(async () => {}),
     subscribe: () => () => {},
   };
@@ -227,5 +229,95 @@ describe("the agent Mobile parity commands", () => {
       [],
     );
     expect(useSessionStore.getState().snapshot.timeline).toEqual(snapshot.timeline.slice(0, 2));
+  });
+
+  it("switches one conversation to full access and auto-approves its pending network permission", async () => {
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      session: session.id,
+      runs: { "run-active": { id: "run-active", status: "running" } },
+      timeline: [{ item: "tool_call", id: "shell-1", run: "run-active" }],
+      pending_permission: {
+        id: "perm-net-1",
+        session: session.id,
+        tool_call: "shell-1",
+        title: "Allow this command to use the network?",
+        risk: "network",
+        options: [
+          { id: "once", kind: "allow_once", label: "Allow once" },
+          { id: "reject", kind: "reject_once", label: "Reject" },
+        ],
+      },
+    };
+    const bridge = await openWithSnapshot(snapshot);
+    useSessionStore.setState({ session: { ...session, id: "other-focused-chat" } });
+
+    await expect(setApprovalPolicy(command("set_approval_policy", {
+      payload: { approval_policy: "full" },
+    }))).resolves.toEqual({ approvalPolicy: "full", scope: "conversation" });
+
+    expect(useSessionStore.getState().approvalPolicies[session.id]).toBe("full");
+    expect(useSessionStore.getState().approvalPolicy).toBe("auto");
+    expect(bridge.setMode).toHaveBeenCalledWith(session.id, "full");
+    expect(bridge.respond).toHaveBeenCalledTimes(1);
+    expect(bridge.respond).toHaveBeenCalledWith(session.id, {
+      kind: "permission",
+      request: "perm-net-1",
+      option: "once",
+    });
+  });
+
+  it("updates only the global default approval policy for default-scoped commands", async () => {
+    useSessionStore.setState({
+      approvalPolicy: "auto",
+      approvalPolicies: { [session.id]: "ask" },
+    });
+
+    await expect(setApprovalPolicy({
+      ...command("set_approval_policy", {
+        payload: { approval_policy: "full", scope: "default" },
+      }),
+      desktop_id: null,
+    })).resolves.toEqual({ approvalPolicy: "full", scope: "default" });
+
+    expect(useSessionStore.getState().approvalPolicy).toBe("full");
+    expect(useSessionStore.getState().approvalPolicies[session.id]).toBe("ask");
+  });
+
+  it("upgrades conversation policy during resolve_permission without double-responding", async () => {
+    const snapshot: Snapshot = {
+      ...emptySnapshot(),
+      session: session.id,
+      runs: { "run-active": { id: "run-active", status: "running" } },
+      timeline: [{ item: "tool_call", id: "shell-1", run: "run-active" }],
+      pending_permission: {
+        id: "perm-net-2",
+        session: session.id,
+        tool_call: "shell-1",
+        title: "Allow this command to use the network?",
+        risk: "network",
+        options: [
+          { id: "once", kind: "allow_once", label: "Allow once" },
+          { id: "reject", kind: "reject_once", label: "Reject" },
+        ],
+      },
+    };
+    const bridge = await openWithSnapshot(snapshot);
+
+    await resolvePermission(command("resolve_permission", {
+      run_id: "run-active",
+      action_id: "perm-net-2",
+      approved: true,
+      payload: { approval_policy: "full" },
+    }));
+
+    expect(useSessionStore.getState().approvalPolicies[session.id]).toBe("full");
+    expect(bridge.setMode).toHaveBeenCalledWith(session.id, "full");
+    expect(bridge.respond).toHaveBeenCalledTimes(1);
+    expect(bridge.respond).toHaveBeenCalledWith(session.id, {
+      kind: "permission",
+      request: "perm-net-2",
+      option: "once",
+    });
   });
 });

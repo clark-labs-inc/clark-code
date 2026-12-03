@@ -9,6 +9,7 @@ import {
 } from "../lib/mobileRemote";
 import type { PendingAttachment } from "../lib/attachments";
 import { mobileRemotePermissionResponse } from "../lib/mobileRemotePermission";
+import { normalizeApprovalPolicy, type ApprovalPolicy } from "../lib/permissions";
 import { notify } from "../lib/notify";
 import {
   mobileRemoteModelSettings,
@@ -184,12 +185,14 @@ async function submitPrompt(
   creds: CloudCreds,
   command: CodeRemoteCommand,
 ): Promise<{
+  approvalPolicy: ApprovalPolicy | null;
   modelSettings: MobileRemoteModelSettings | null;
   promptReceipt: PromptReceipt | null;
 }> {
   const text = commandText(command);
   const attachments = await commandAttachments(creds, command);
   const modelSettings = mobileRemoteModelSettings(command);
+  const requestedApprovalPolicy = normalizeApprovalPolicy(commandPayload(command).approval_policy);
   if (command.command_type !== "start_session" && !text && attachments.length === 0) {
     remoteFailure("invalid_command", "Clark Code command has no prompt or attachments.");
   }
@@ -206,12 +209,13 @@ async function submitPrompt(
   } else if (!useSessionStore.getState().session) {
     await useSessionStore.getState().startSession();
   }
-  if (!useSessionStore.getState().session) {
+  const activeSession = useSessionStore.getState().session;
+  if (!activeSession) {
     remoteFailure("desktop_unavailable", "Clark Code session did not start.", true);
   }
   if (
     command.command_type === "send_message" &&
-    useSessionStore.getState().session?.id !== command.desktop_id
+    activeSession.id !== command.desktop_id
   ) {
     // Sessions run in parallel now, so an open should always bind; reaching
     // here means the open itself failed (e.g. its SSH host is gone).
@@ -221,20 +225,65 @@ async function submitPrompt(
       true,
     );
   }
+  if (requestedApprovalPolicy) {
+    await useSessionStore.getState().setConversationApprovalPolicy(
+      activeSession.id,
+      requestedApprovalPolicy,
+    );
+  }
   if (modelSettings) {
     await useSessionStore.getState().updateModelSettings(modelSettings);
   }
   const promptReceipt = text || attachments.length ? await sendRemotePrompt(text, attachments) : null;
-  return { modelSettings, promptReceipt };
+  return {
+    approvalPolicy: requestedApprovalPolicy ?? normalizeApprovalPolicy(useSessionStore.getState().session?.mode) ?? null,
+    modelSettings,
+    promptReceipt,
+  };
 }
 
-export async function resolvePermission(command: CodeRemoteCommand): Promise<void> {
+export async function resolvePermission(command: CodeRemoteCommand): Promise<ApprovalPolicy | null> {
   const { state, entry, snapshot } = await requireLiveDesktop(command);
   const response = mobileRemotePermissionResponse(snapshot, command);
   if (!state.bridge) {
     remoteFailure("desktop_unavailable", "Clark Code desktop session is not connected.", true);
   }
+  const requestedPolicy = normalizeApprovalPolicy(commandPayload(command).approval_policy);
+  if (requestedPolicy && command.request.approved === true) {
+    await useSessionStore.getState().setConversationApprovalPolicy(entry.session.id, requestedPolicy);
+    if (entry.autoResolvedId !== snapshot.pending_permission?.id) {
+      await state.bridge.respond(entry.session.id, response);
+    }
+    return requestedPolicy;
+  }
   await state.bridge.respond(entry.session.id, response);
+  return null;
+}
+
+export async function setApprovalPolicy(command: CodeRemoteCommand): Promise<{
+  approvalPolicy: ApprovalPolicy;
+  scope: "conversation" | "default";
+}> {
+  const payload = commandPayload(command);
+  const policy = normalizeApprovalPolicy(payload.approval_policy);
+  if (!policy) {
+    remoteFailure("invalid_command", "Clark Code approval policy is invalid.");
+  }
+  if (payload.scope === "default") {
+    const updatedAt = typeof payload.updated_at === "string" && payload.updated_at.trim()
+      ? payload.updated_at.trim()
+      : null;
+    useSessionStore.getState().setDefaultApprovalPolicy(policy, {
+      syncToCloud: false,
+      updatedAt,
+    });
+    return { approvalPolicy: policy, scope: "default" };
+  }
+  if (!command.desktop_id) {
+    remoteFailure("invalid_command", "Clark Code approval policy command is not bound to a conversation.");
+  }
+  await useSessionStore.getState().setConversationApprovalPolicy(command.desktop_id, policy);
+  return { approvalPolicy: policy, scope: "conversation" };
 }
 
 export async function cancelRun(command: CodeRemoteCommand): Promise<void> {
@@ -340,16 +389,23 @@ export async function runCommand(
   if (accepted.command.status !== "accepted" || !stillCurrent()) return;
   try {
     let modelSettings: MobileRemoteModelSettings | null = null;
+    let approvalPolicy: ApprovalPolicy | null = null;
+    let approvalScope: "conversation" | "default" | null = null;
     let runId: string | null = null;
     if (command.command_type === "start_session" || command.command_type === "send_message") {
       const submitted = await submitPrompt(creds, command);
       modelSettings = submitted.modelSettings;
+      approvalPolicy = submitted.approvalPolicy;
       runId = submitted.promptReceipt?.runId ?? null;
       if (command.command_type === "start_session") await publishProjects();
     } else if (command.command_type === "cancel_run") {
       await cancelRun(command);
     } else if (command.command_type === "resolve_permission") {
-      await resolvePermission(command);
+      approvalPolicy = await resolvePermission(command);
+    } else if (command.command_type === "set_approval_policy") {
+      const updated = await setApprovalPolicy(command);
+      approvalPolicy = updated.approvalPolicy;
+      approvalScope = updated.scope;
     } else if (command.command_type === "steer_run") {
       await steerRun(command);
     } else if (command.command_type === "compact_conversation") {
@@ -363,7 +419,9 @@ export async function runCommand(
     if (!stillCurrent()) return;
     const sessionId = command.command_type === "start_session"
       ? useSessionStore.getState().session?.id ?? null
-      : command.desktop_id ?? useSessionStore.getState().session?.id ?? null;
+      : approvalScope === "default"
+        ? null
+        : command.desktop_id ?? useSessionStore.getState().session?.id ?? null;
     const completed = await ackCodeRemoteCommand(
       creds,
       hostId,
@@ -371,8 +429,10 @@ export async function runCommand(
       command.command_id,
       "completed",
       {
-        desktop_id: sessionId,
+        ...(sessionId ? { desktop_id: sessionId } : {}),
         ...(runId ? { run_id: runId } : {}),
+        ...(approvalPolicy ? { approval_policy: approvalPolicy } : {}),
+        ...(approvalScope ? { scope: approvalScope } : {}),
         submitted_at: new Date().toISOString(),
         ...(modelSettings ? {
           model: modelSettings.model,

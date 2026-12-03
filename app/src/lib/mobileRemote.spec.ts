@@ -4,7 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   CODE_REMOTE_CAPABILITIES,
   CODE_REMOTE_PROTOCOL_VERSION,
+  getCodeRemotePreferences,
   registerCodeRemoteHost,
+  setCodeRemotePreferences,
 } from "./mobileRemote";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -51,10 +53,25 @@ describe("registerCodeRemoteHost", () => {
           "steer_run",
           "compact_conversation",
           "edit_and_resend",
+          "set_approval_policy",
         ],
         projects: [],
         models: [],
       },
+    });
+  });
+
+  it("reads and updates synced Clark Code default approval preferences", async () => {
+    await getCodeRemotePreferences({ accountScope: "id:account-one" });
+    expect(invoke).toHaveBeenCalledWith("product_request", {
+      operation: "mobile.preferences_get",
+      payload: {},
+    });
+
+    await setCodeRemotePreferences({ accountScope: "id:account-one" }, "full");
+    expect(invoke).toHaveBeenCalledWith("product_request", {
+      operation: "mobile.preferences_set",
+      payload: { defaultApprovalPolicy: "full" },
     });
   });
 });

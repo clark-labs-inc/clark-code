@@ -53,6 +53,7 @@ import {
   specialistConnectConfig,
 } from "../lib/specialists";
 import { authAccountMatches } from "../lib/account";
+import { normalizeApprovalPolicy } from "../lib/permissions";
 import { isQuickChatProject } from "../lib/projectSidebar";
 import { productModule } from "../product/productModule";
 import { quickChatModelSettings } from "../lib/localAgent";
@@ -855,7 +856,11 @@ export function createConversationActions(set: SessionSet, get: SessionGet): Con
       // has one, else the global default — so reopening a chat you'd set to
       // "Full access" restarts it there, not on whatever the composer happens
       // to show now.
-      const mode = effectiveApprovalPolicy(get().approvalPolicy, get().approvalPolicies, id);
+      const metaMode = normalizeApprovalPolicy(openingMeta?.mode);
+      const mode =
+        get().approvalPolicies[id]
+        ?? metaMode
+        ?? effectiveApprovalPolicy(get().approvalPolicy, get().approvalPolicies, id);
       const savedSettings = effectiveModelSettings(localSettings, get().chatModels, id);
       const effSettings = quickChat
         ? quickChatModelSettings(savedSettings)

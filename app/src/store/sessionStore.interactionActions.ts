@@ -59,6 +59,9 @@ import { specialistModelSettings } from "../lib/specialistModel";
 import {
 } from "../lib/specialists";
 import { authAccountMatches } from "../lib/account";
+import { setCodeRemotePreferences } from "../lib/mobileRemote";
+import { saveApprovalPolicyUpdatedAt } from "../lib/permissions";
+import { mergedOf } from "./sessionStore.runtime";
 import type { ResumeTranscript } from "../core-bridge/types";
 import { isQuickChatProject, projectDisplayName } from "../lib/projectSidebar";
 import { quickChatModelSettings } from "../lib/localAgent";
@@ -152,6 +155,7 @@ type InteractionActions = Pick<
   | "steerQueued"
   | "removeQueued"
   | "setApprovalPolicy"
+  | "setConversationApprovalPolicy"
   | "setDefaultApprovalPolicy"
   | "cycleApprovalPolicy"
   | "setCollaborationMode"
@@ -818,57 +822,105 @@ export function createInteractionActions(set: SessionSet, get: SessionGet): Inte
     set((s) => ({ queued: s.queued.filter((q) => q.id !== id) }));
   },
 
+  setConversationApprovalPolicy: async (conversationId, mode) => {
+    const { auth, bridge, session, approvalPolicies, conversations } = get();
+    const accountScope = codeKeyAccountBinding(auth);
+    const nextPolicies = { ...approvalPolicies, [conversationId]: mode };
+    saveApprovalPolicies(nextPolicies, accountScope);
+
+    const entry = liveSessions.get(conversationId);
+    if (entry && entry.session.provider === "local") {
+      entry.session = { ...entry.session, mode };
+    }
+    const isFocusedLocal = session?.id === conversationId && session.provider === "local";
+    const nextConversations = conversations.some((c) => c.id === conversationId)
+      ? conversations.map((c) => (c.id === conversationId ? { ...c, mode } : c))
+      : conversations;
+    set({
+      approvalPolicies: nextPolicies,
+      conversations: nextConversations,
+      ...(isFocusedLocal && session ? { session: { ...session, mode } } : {}),
+    });
+
+    const isLocalLive = entry ? entry.session.provider === "local" : isFocusedLocal;
+    if (isLocalLive && bridge?.setMode) {
+      await bridge.setMode(conversationId, mode).catch((error) => {
+        if (authAccountMatches(auth, get().auth)) set({ error: String(error) });
+      });
+    }
+
+    const snap = entry
+      ? mergedOf(entry)
+      : session?.id === conversationId
+        ? get().snapshot
+        : snapshotCache.get(conversationId) ?? null;
+
+    // If a prompt is open in this chat and the new mode would grant it,
+    // resolve it immediately — even if this chat is running in the background.
+    const pend = snap?.pending_permission;
+    if (bridge && pend && wouldAutoApprove(mode, pend)) {
+      const opt = pickAllowOption(pend);
+      if (opt && entry?.autoResolvedId !== pend.id) {
+        if (entry) entry.autoResolvedId = pend.id;
+        await bridge
+          .respond(conversationId, { kind: "permission", request: pend.id, option: opt.id })
+          .catch((e) => {
+            if (entry && entry.autoResolvedId === pend.id) entry.autoResolvedId = null;
+            if (authAccountMatches(auth, get().auth)) set({ error: String(e) });
+          });
+      }
+    }
+
+    // Push the updated conversation mode to cloud immediately so Mobile reflects
+    // the new approval policy without waiting for the next turn.
+    const creds = cloudCreds(get().auth);
+    if (creds && snap) {
+      const prev = get().conversations.find((c) => c.id === conversationId);
+      if (prev) {
+        const meta: ConversationMeta = { ...prev, mode };
+        scheduleCloudPut(creds, meta, snap, isBusy(snap) ? "running" : "idle");
+      }
+    }
+  },
+
   setApprovalPolicy: (mode) => {
-    const { auth, bridge, session, approvalPolicies } = get();
+    const { session } = get();
     // With an open local chat, change THAT chat's level — not every live
     // conversation's. Other chats keep running under whatever they were pinned
     // with; only the focused conversation's override (and its host mode) move.
     // With no open chat (the start screen) edit the global default instead; the
     // next chat pins it for itself when it goes live.
-    const hasOpenLocal = session?.provider === "local";
-    if (hasOpenLocal && session) {
-      const id = session.id;
-      const nextPolicies = { ...approvalPolicies, [id]: mode };
-      saveApprovalPolicies(nextPolicies, codeKeyAccountBinding(auth));
-      // Keep the live pool's copy in sync so the background drain and a reattach
-      // see the new mode.
-      const entry = liveSessions.get(id);
-      if (entry && entry.session.provider === "local") {
-        entry.session = { ...entry.session, mode };
-      }
-      set({ approvalPolicies: nextPolicies, session: { ...session, mode } });
-      if (bridge?.setMode) {
-        void bridge.setMode(id, mode).catch((error) => {
-          if (authAccountMatches(auth, get().auth)) set({ error: String(error) });
-        });
-      }
-      const { snapshot } = get();
-      // If a prompt is open in this chat and the new mode would grant it,
-      // resolve it now.
-      const pend = snapshot.pending_permission;
-      if (bridge && pend && wouldAutoApprove(mode, pend)) {
-        const opt = pickAllowOption(pend);
-        if (opt) {
-          void bridge
-            .respond(id, { kind: "permission", request: pend.id, option: opt.id })
-            .catch((e) => {
-              if (authAccountMatches(auth, get().auth)) set({ error: String(e) });
-            });
-        }
-      }
+    if (session?.provider === "local") {
+      void get().setConversationApprovalPolicy(session.id, mode);
     } else {
-      saveApprovalPolicy(mode, codeKeyAccountBinding(auth));
-      set({ approvalPolicy: mode });
+      get().setDefaultApprovalPolicy(mode);
     }
   },
 
-  setDefaultApprovalPolicy: (mode) => {
+  setDefaultApprovalPolicy: (mode, options) => {
     // Only the account-wide default moves — never a chat's own override and
     // never a live session's host mode. Pinned chats keep their own level, so
     // this only affects the next chat that goes live (same invariant as the
     // model default).
-    saveApprovalPolicy(mode, codeKeyAccountBinding(get().auth));
+    const auth = get().auth;
+    const accountScope = codeKeyAccountBinding(auth);
+    saveApprovalPolicy(mode, accountScope);
+    if (options?.updatedAt) {
+      saveApprovalPolicyUpdatedAt(options.updatedAt, accountScope);
+    }
     set({ approvalPolicy: mode });
+    if (options?.syncToCloud !== false) {
+      const creds = cloudCreds(auth);
+      if (creds) {
+        void setCodeRemotePreferences(creds, mode)
+          .then((saved) => {
+            if (saved?.updated_at && authAccountMatches(auth, get().auth)) {
+              saveApprovalPolicyUpdatedAt(saved.updated_at, accountScope);
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
   },
 
   cycleApprovalPolicy: () => {

@@ -281,10 +281,17 @@ export interface SessionState {
   steerQueued: (id: string) => Promise<void>;
   removeQueued: (id: string) => void;
   setApprovalPolicy: (mode: ApprovalPolicy) => void;
+  /** Change a specific conversation's approval policy (whether focused, running
+   *  in the background, or closed), updating its host mode, auto-approving any
+   *  now-eligible pending permission, and syncing the updated metadata. */
+  setConversationApprovalPolicy: (conversationId: string, mode: ApprovalPolicy) => Promise<void>;
   /** Change only the account-wide default — never a chat's own level or a live
    *  session's mode. Used by the Settings picker; the composer pill (and
    *  Shift+Tab) edit the focused chat via `setApprovalPolicy`. */
-  setDefaultApprovalPolicy: (mode: ApprovalPolicy) => void;
+  setDefaultApprovalPolicy: (
+    mode: ApprovalPolicy,
+    options?: { syncToCloud?: boolean; updatedAt?: string | null },
+  ) => void;
   /** Shift+Tab: advance to the next permission mode in the cycle. */
   cycleApprovalPolicy: () => void;
   setCollaborationMode: (mode: CollaborationMode) => void;

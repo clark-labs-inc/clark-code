@@ -6,6 +6,7 @@
 // record host receipts.
 
 import type { CloudCreds } from "./cloudHistory";
+import type { ApprovalPolicy } from "./permissions";
 import { productRequest } from "../product/productBridge";
 
 export type CodeRemoteProjectKind = "local" | "ssh";
@@ -20,6 +21,7 @@ export const CODE_REMOTE_CAPABILITIES: CodeRemoteCapability[] = [
   "steer_run",
   "compact_conversation",
   "edit_and_resend",
+  "set_approval_policy",
 ];
 
 export interface CodeRemoteProjectRegistration {
@@ -56,7 +58,8 @@ export interface CodeRemoteCommand {
     | "resolve_permission"
     | "steer_run"
     | "compact_conversation"
-    | "edit_and_resend";
+    | "edit_and_resend"
+    | "set_approval_policy";
   request: Record<string, unknown>;
   response?: Record<string, unknown> | null;
   status: "pending" | "delivered" | "accepted" | "completed" | "failed" | "rejected";
@@ -153,5 +156,25 @@ export async function downloadCodeRemoteAttachment(
   return productRequest<DownloadedCodeRemoteAttachment>("mobile.attachment_download", {
     commandId,
     attachmentId,
+  });
+}
+
+export interface CodeRemotePreferences {
+  default_approval_policy: ApprovalPolicy | null;
+  updated_at: string | null;
+}
+
+export async function getCodeRemotePreferences(
+  _creds: CloudCreds,
+): Promise<CodeRemotePreferences> {
+  return productRequest<CodeRemotePreferences>("mobile.preferences_get", {});
+}
+
+export async function setCodeRemotePreferences(
+  _creds: CloudCreds,
+  defaultApprovalPolicy: ApprovalPolicy,
+): Promise<CodeRemotePreferences> {
+  return productRequest<CodeRemotePreferences>("mobile.preferences_set", {
+    defaultApprovalPolicy,
   });
 }

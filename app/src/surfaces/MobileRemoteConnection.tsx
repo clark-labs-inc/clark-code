@@ -3,7 +3,17 @@ import { getVersion } from "@tauri-apps/api/app";
 import { useSessionStore } from "../store/sessionStore";
 import { authConnection } from "../lib/auth";
 import { cloudCreds } from "../lib/cloudHistory";
-import { CODE_REMOTE_CAPABILITIES, CODE_REMOTE_PROTOCOL_VERSION, pollCodeRemoteCommands, registerCodeRemoteHost } from "../lib/mobileRemote";
+import {
+  CODE_REMOTE_CAPABILITIES,
+  CODE_REMOTE_PROTOCOL_VERSION,
+  getCodeRemotePreferences,
+  pollCodeRemoteCommands,
+  registerCodeRemoteHost,
+} from "../lib/mobileRemote";
+import {
+  loadApprovalPolicyUpdatedAt,
+  normalizeApprovalPolicy,
+} from "../lib/permissions";
 import { discoverRepositories, projectKnowledgeEnabled, syncRepositoriesUnderRoot } from "../lib/repositoryKnowledge";
 import { desktopInstanceId, desktopIdentity } from "../lib/desktopHost";
 import { codeKeyAccountBinding } from "../lib/account";
@@ -90,6 +100,24 @@ export function MobileRemoteAgent() {
               capabilities: CODE_REMOTE_CAPABILITIES,
               projects: currentProjects(),
             });
+            const prefs = await getCodeRemotePreferences(currentCreds).catch(() => null);
+            if (!stopped && accountStillCurrent() && prefs?.default_approval_policy) {
+              const cloudPolicy = normalizeApprovalPolicy(prefs.default_approval_policy);
+              const cloudUpdatedAt = typeof prefs.updated_at === "string" ? prefs.updated_at : null;
+              const localUpdatedAt = loadApprovalPolicyUpdatedAt(currentCreds.accountScope);
+              const cloudMs = cloudUpdatedAt ? Date.parse(cloudUpdatedAt) : NaN;
+              const localMs = localUpdatedAt ? Date.parse(localUpdatedAt) : NaN;
+              const shouldAdopt = Boolean(cloudPolicy) && (
+                !localUpdatedAt
+                || (Number.isFinite(cloudMs) && (!Number.isFinite(localMs) || cloudMs > localMs))
+              );
+              if (cloudPolicy && shouldAdopt) {
+                useSessionStore.getState().setDefaultApprovalPolicy(cloudPolicy, {
+                  syncToCloud: false,
+                  updatedAt: cloudUpdatedAt,
+                });
+              }
+            }
             if (!stopped && accountStillCurrent()) setRegistrationFailed(false);
           },
           refreshRepositories,

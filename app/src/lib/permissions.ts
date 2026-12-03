@@ -80,6 +80,7 @@ export function wouldAutoApprove(policy: ApprovalPolicy, req: PermissionRequest)
 }
 
 const APPROVAL_KEY = "agent-desktop:approval-policy";
+const APPROVAL_UPDATED_AT_KEY = "agent-desktop:approval-policy-updated-at";
 const APPROVAL_POLICIES_KEY = "agent-desktop:approval-policies";
 const COLLABORATION_KEY = "agent-desktop:collaboration-mode";
 
@@ -101,8 +102,25 @@ export function saveApprovalPolicy(policy: ApprovalPolicy, scope: string | null)
   }
 }
 
+export function loadApprovalPolicyUpdatedAt(scope: string | null): string | null {
+  try {
+    const value = localStorage.getItem(accountScopedKey(APPROVAL_UPDATED_AT_KEY, scope));
+    return value && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveApprovalPolicyUpdatedAt(updatedAt: string, scope: string | null): void {
+  try {
+    localStorage.setItem(accountScopedKey(APPROVAL_UPDATED_AT_KEY, scope), updatedAt);
+  } catch {
+    /* ignore */
+  }
+}
+
 /** Only the three known policies are ever stored; anything else is dropped. */
-function normalizeApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
+export function normalizeApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
   return value === "ask" || value === "auto" || value === "full" ? value : undefined;
 }
 
