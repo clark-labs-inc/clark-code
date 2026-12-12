@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
 import { Copy, Check, FileText, Pencil, Sparkles } from "lucide-react";
@@ -7,6 +7,7 @@ import {
   CHAT_REDUCED_ROW_MOTION,
   CHAT_REDUCED_TEXT_ANIMATION,
   CHAT_TEXT_ANIMATION,
+  STREAM_SETTLE_MS,
   chatRowMotion,
 } from "../lib/motion";
 import { cn } from "../lib/cn";
@@ -152,6 +153,24 @@ function MessageImpl({
   readOnly?: boolean;
 }) {
   const reduce = useReducedMotion();
+  // Hold Streamdown's animated spans briefly after streaming ends so words
+  // currently mid-fade finish landing smoothly instead of snapping when
+  // `isAnimating` flips to false on the turn-complete / tool-handoff frame.
+  const [settling, setSettling] = useState(false);
+  const wasStreamingRef = useRef(streaming);
+  const keepAnimating = streaming || settling || (!streaming && wasStreamingRef.current);
+  useEffect(() => {
+    if (streaming) {
+      wasStreamingRef.current = true;
+      setSettling(false);
+      return;
+    }
+    if (!wasStreamingRef.current) return;
+    wasStreamingRef.current = false;
+    setSettling(true);
+    const timer = window.setTimeout(() => setSettling(false), STREAM_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [streaming]);
   // User turns carry attachment echo blocks (image / resource_link) alongside
   // the text; keep those out of the flattened copy/edit body.
   const source = role === "user" ? "" : text(blocks);
@@ -217,7 +236,9 @@ function MessageImpl({
       <div className="min-w-0 w-full space-y-1.5">
         {spans.map((span, i) => {
           const kind = span.kind;
-          const live = streaming && i === spans.length - 1;
+          const isLastSpan = i === spans.length - 1;
+          const live = streaming && isLastSpan;
+          const animating = keepAnimating && isLastSpan;
           return (
             <div
               key={i}
@@ -232,7 +253,7 @@ function MessageImpl({
                 mode="streaming"
                 className="min-w-0 w-full"
                 animated={reduce ? CHAT_REDUCED_TEXT_ANIMATION : CHAT_TEXT_ANIMATION}
-                isAnimating={live}
+                isAnimating={animating}
               >
                 {span.text}
               </MarkdownContent>

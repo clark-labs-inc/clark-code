@@ -96,9 +96,11 @@ describe("SpecialistConversationRow", () => {
 });
 
 describe("SpecialistNavigation layout", () => {
-  it("keeps the full navigation section collapsible", () => {
+  it("starts expanded by default, stays collapsible, and does not auto-collapse on chat switches", () => {
+    expect(navigationSource).toContain("useState(true)");
     expect(navigationSource).toContain("aria-controls=\"specialist-navigation-list\"");
     expect(navigationSource).toContain("aria-expanded={navigationOpen}");
-    expect(navigationSource).toContain("setNavigationOpen(active !== null)");
+    expect(navigationSource).toContain("if (active !== null) setNavigationOpen(true);");
+    expect(navigationSource).not.toContain("setNavigationOpen(active !== null)");
   });
 });

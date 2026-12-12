@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import { ChevronRight, Loader2, MessageSquare, Network, Plus, Trash2 } from "lucide-react";
 import { useSessionStore } from "../../store/sessionStore";
 import { useSpecialistStore } from "../../store/specialistStore";
@@ -11,6 +13,7 @@ import type { ConversationMeta } from "../../lib/history";
 import { specialistConversationsForNavigation } from "../../lib/specialistNavigation";
 import { currentActivity } from "../../lib/activity";
 import { cn } from "../../lib/cn";
+import { EXPAND, EXPAND_REDUCED } from "../../lib/motion";
 import { productModule } from "../../product/productModule";
 import { newSpecialistConversation } from "../sidebar/newSession";
 
@@ -133,13 +136,14 @@ export function SpecialistNavigation({ rail = false }: { rail?: boolean }) {
   const openConversation = useSessionStore((state) => state.openConversation);
   const deleteConversation = useSessionStore((state) => state.deleteConversation);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
-  const [navigationOpen, setNavigationOpen] = useState(() => active !== null);
+  const [navigationOpen, setNavigationOpen] = useState(true);
+  const reduceMotion = useReducedMotion();
 
-  // Ordinary conversations should get the sidebar's full height. Keep the
-  // last expanded specialist branch in the store so reopening this section
-  // still lands on the same saved specialist history.
+  // Keep Specialist lenses visible by default so users can discover them
+  // immediately. Opening a specialist ensures the section is expanded, while
+  // returning to an ordinary chat preserves whatever toggle state the user chose.
   useEffect(() => {
-    setNavigationOpen(active !== null);
+    if (active !== null) setNavigationOpen(true);
   }, [active]);
 
   const choose = (kind: SpecialistKind) => {
@@ -196,86 +200,93 @@ export function SpecialistNavigation({ rail = false }: { rail?: boolean }) {
           </span>
         )}
       </button>
-      {navigationOpen && (
-        <div id="specialist-navigation-list" className="space-y-0.5">
-          {ITEMS.map(({ kind, icon: Icon }) => {
-            const selected = active === kind;
-            // Access gates paid specialist actions, not the user's navigation
-            // history. Keep saved chats visible during entitlement checks,
-            // downgrades, and outages so a selected recovery target never vanishes.
-            const specialistConversations = specialistConversationsForNavigation(
-              conversations,
-              kind,
-            );
-            return (
-              <div key={kind}>
-                <div className="flex h-9 items-center">
-                  <button
-                    type="button"
-                    data-qa={`specialist-nav-${kind}`}
-                    onClick={() => choose(kind)}
-                    aria-current={selected ? "page" : undefined}
-                    className={cn(
-                      "flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-base font-medium leading-none transition",
-                      selected
-                        ? "text-ink"
-                        : "text-ink-secondary hover:bg-bg-hover hover:text-ink",
-                    )}
-                  >
-                    <Icon className={cn("size-[18px] shrink-0", selected && "text-accent")} />
-                    <span className="truncate">{SPECIALISTS[kind].label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-qa={`specialist-new-session-${kind}`}
-                    onClick={() => newSpecialistConversation(kind)}
-                    aria-label={`New ${SPECIALISTS[kind].label} session`}
-                    title={`New ${SPECIALISTS[kind].label} session`}
-                    className="grid size-8 shrink-0 place-items-center rounded-md text-ink-muted transition hover:bg-bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
-                  >
-                    <Plus className="size-4" />
-                  </button>
-                </div>
-                {expanded === kind && specialistConversations.length > 0 && (
-                  <div className="relative ml-[17px] border-l border-accent/40 py-0.5 pl-[14px]">
-                    {specialistConversations.map((conversation) => (
-                      <div
-                        key={conversation.id}
-                        className="relative before:absolute before:-left-[14px] before:top-1/2 before:w-[14px] before:border-t before:border-accent/40"
-                      >
-                        <SpecialistConversationRow
-                          conversation={conversation}
-                          selected={navigatedConversationId === conversation.id}
-                          opening={openingId === conversation.id}
-                          running={
-                            runningIds.includes(conversation.id)
-                            || (sessionId === conversation.id && activeConversationBusy)
-                          }
-                          deleting={
-                            mutatingIds.has(conversation.id)
-                            && conversationMutation?.kind === "delete"
-                          }
-                          confirmingDelete={confirmingDeleteId === conversation.id}
-                          onOpen={() => {
-                            setConfirmingDeleteId(null);
-                            void openConversation(conversation.id);
-                          }}
-                          onRequestDelete={() => setConfirmingDeleteId(conversation.id)}
-                          onConfirmDelete={() => {
-                            setConfirmingDeleteId(null);
-                            void deleteConversation(conversation.id);
-                          }}
-                          onCancelDelete={() => setConfirmingDeleteId(null)}
-                        />
-                      </div>
-                    ))}
+      <AnimatePresence initial={false}>
+        {navigationOpen && (
+          <m.div
+            key="specialist-navigation-list"
+            id="specialist-navigation-list"
+            {...(reduceMotion ? EXPAND_REDUCED : EXPAND)}
+            className="space-y-0.5 overflow-hidden"
+          >
+            {ITEMS.map(({ kind, icon: Icon }) => {
+              const selected = active === kind;
+              // Access gates paid specialist actions, not the user's navigation
+              // history. Keep saved chats visible during entitlement checks,
+              // downgrades, and outages so a selected recovery target never vanishes.
+              const specialistConversations = specialistConversationsForNavigation(
+                conversations,
+                kind,
+              );
+              return (
+                <div key={kind}>
+                  <div className="flex h-9 items-center">
+                    <button
+                      type="button"
+                      data-qa={`specialist-nav-${kind}`}
+                      onClick={() => choose(kind)}
+                      aria-current={selected ? "page" : undefined}
+                      className={cn(
+                        "flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-base font-medium leading-none transition",
+                        selected
+                          ? "text-ink"
+                          : "text-ink-secondary hover:bg-bg-hover hover:text-ink",
+                      )}
+                    >
+                      <Icon className={cn("size-[18px] shrink-0", selected && "text-accent")} />
+                      <span className="truncate">{SPECIALISTS[kind].label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-qa={`specialist-new-session-${kind}`}
+                      onClick={() => newSpecialistConversation(kind)}
+                      aria-label={`New ${SPECIALISTS[kind].label} session`}
+                      title={`New ${SPECIALISTS[kind].label} session`}
+                      className="grid size-8 shrink-0 place-items-center rounded-md text-ink-muted transition hover:bg-bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <Plus className="size-4" />
+                    </button>
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+                  {expanded === kind && specialistConversations.length > 0 && (
+                    <div className="relative ml-[17px] border-l border-accent/40 py-0.5 pl-[14px]">
+                      {specialistConversations.map((conversation) => (
+                        <div
+                          key={conversation.id}
+                          className="relative before:absolute before:-left-[14px] before:top-1/2 before:w-[14px] before:border-t before:border-accent/40"
+                        >
+                          <SpecialistConversationRow
+                            conversation={conversation}
+                            selected={navigatedConversationId === conversation.id}
+                            opening={openingId === conversation.id}
+                            running={
+                              runningIds.includes(conversation.id)
+                              || (sessionId === conversation.id && activeConversationBusy)
+                            }
+                            deleting={
+                              mutatingIds.has(conversation.id)
+                              && conversationMutation?.kind === "delete"
+                            }
+                            confirmingDelete={confirmingDeleteId === conversation.id}
+                            onOpen={() => {
+                              setConfirmingDeleteId(null);
+                              void openConversation(conversation.id);
+                            }}
+                            onRequestDelete={() => setConfirmingDeleteId(conversation.id)}
+                            onConfirmDelete={() => {
+                              setConfirmingDeleteId(null);
+                              void deleteConversation(conversation.id);
+                            }}
+                            onCancelDelete={() => setConfirmingDeleteId(null)}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </m.div>
+        )}
+      </AnimatePresence>
     </section>
   );
 }

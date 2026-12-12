@@ -710,6 +710,12 @@ impl Provider for LocalAgentProvider {
             &user_request,
             "security:security-deep",
         );
+        let security_assistant_turn = crate::skills::invokes_skill(
+            &run_skills,
+            &input.blocks,
+            &user_request,
+            "security:assistant",
+        );
         let security_turn = security_deep_turn
             || ["security:security-scan", "security:security-diff"]
                 .into_iter()
@@ -741,7 +747,7 @@ impl Provider for LocalAgentProvider {
                 .with_reasoning_effort(policy.reasoning_effort.as_deref()),
             None => llm,
         };
-        if security_turn {
+        if security_turn || security_assistant_turn {
             let mut session = self.session.lock().await;
             session
                 .deferred_tools

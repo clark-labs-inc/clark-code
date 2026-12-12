@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
 import { productName } from "../product/productModule";
-import { useReducedMotion } from "motion/react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
 import { ChevronRight, MessageSquare, FolderGit2, Server } from "lucide-react";
 import { useSessionStore } from "../store/sessionStore";
 import {
   DUR,
+  FADE,
   RISE,
   accessibleMotion,
   staggeredTransition,
@@ -73,42 +74,57 @@ export function StartCard() {
           </p>
         </div>
 
-        {recent.length > 0 ? (
-          <div>
-            <div className="mb-3 flex items-center justify-between px-1">
-              <h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-muted">
-                Recent work
-              </h2>
-              {hiddenCount > 0 && !showAll && (
-                <button
-                  onClick={() => setShowAll(true)}
-                  className="text-sm font-medium text-ink-muted transition hover:text-ink"
-                >
-                  Show all
-                </button>
-              )}
-              {showAll && recent.length > 5 && (
-                <button
-                  onClick={() => setShowAll(false)}
-                  className="text-sm font-medium text-ink-muted transition hover:text-ink"
-                >
-                  Show less
-                </button>
-              )}
-            </div>
-            <div className="flex flex-col">
-              {shown.map((c) => (
-                <SessionRow key={c.id} c={c} />
-              ))}
-            </div>
-          </div>
-        ) : (
-          <p className="text-sm text-ink-muted">
-            {conversationsLoading
-              ? "Loading your sessions…"
-              : "Describe a task below to start your first session."}
-          </p>
-        )}
+        <AnimatePresence mode="wait" initial={false}>
+          {recent.length > 0 ? (
+            <m.div key="recent" {...accessibleMotion(FADE, reduce)}>
+              <div className="mb-3 flex items-center justify-between px-1">
+                <h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-muted">
+                  Recent work
+                </h2>
+                {hiddenCount > 0 && !showAll && (
+                  <button
+                    onClick={() => setShowAll(true)}
+                    className="text-sm font-medium text-ink-muted transition hover:text-ink"
+                  >
+                    Show all
+                  </button>
+                )}
+                {showAll && recent.length > 5 && (
+                  <button
+                    onClick={() => setShowAll(false)}
+                    className="text-sm font-medium text-ink-muted transition hover:text-ink"
+                  >
+                    Show less
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-col">
+                {shown.map((c) => (
+                  <SessionRow key={c.id} c={c} />
+                ))}
+              </div>
+            </m.div>
+          ) : conversationsLoading ? (
+            <m.div
+              key="loading"
+              role="status"
+              aria-label="Loading your sessions"
+              {...accessibleMotion(FADE, reduce)}
+              className="space-y-2.5"
+            >
+              <div className="skeleton h-3 w-24" />
+              <div className="flex flex-col gap-2 pt-1">
+                <div className="skeleton h-10 w-full rounded-lg" />
+                <div className="skeleton h-10 w-5/6 rounded-lg" />
+                <div className="skeleton h-10 w-2/3 rounded-lg" />
+              </div>
+            </m.div>
+          ) : (
+            <m.p key="empty" {...accessibleMotion(FADE, reduce)} className="text-sm text-ink-muted">
+              Describe a task below to start your first session.
+            </m.p>
+          )}
+        </AnimatePresence>
       </m.div>
     </div>
   );

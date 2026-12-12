@@ -12,6 +12,8 @@ import {
   RISE_SMALL,
   SLIDE_LEFT,
   SLIDE_RIGHT,
+  STREAM_SETTLE_MS,
+  TEXT_SWAP,
   accessibleMotion,
   chatRowMotion,
   commitChatRowKeys,
@@ -19,6 +21,7 @@ import {
   enteringChatRowKeys,
   indeterminateTransition,
   staggeredTransition,
+  workspaceNavigationMotion,
 } from "./motion";
 
 describe("motion policy", () => {
@@ -150,6 +153,21 @@ describe("motion policy", () => {
       "conversation-a",
       ["old-user", "old-agent", "new-user"],
     ).size).toBe(0);
+  });
+
+  it("gives workspace navigation and inline status swaps perceptible, reduced-motion-safe cues", () => {
+    const nav = workspaceNavigationMotion(false);
+    expect(nav.frames[0]).toMatchObject({ opacity: 0.25, transform: "translate3d(0, 6px, 0)" });
+    expect(nav.frames[1]).toMatchObject({ opacity: 1, transform: "translate3d(0, 0, 0)" });
+
+    const navReduced = workspaceNavigationMotion(true);
+    expect(navReduced.frames[0]).toEqual({ opacity: 0.6 });
+    expect(JSON.stringify(navReduced.frames)).not.toContain("translate");
+
+    const reducedSwap = accessibleMotion(TEXT_SWAP, true);
+    expect(reducedSwap.initial).toEqual({ opacity: 0 });
+    expect(JSON.stringify(reducedSwap)).not.toContain("translate");
+    expect(STREAM_SETTLE_MS).toBeGreaterThan(CHAT_TEXT_ANIMATION.duration);
   });
 
   it("treats a switched conversation's replayed history as settled", () => {

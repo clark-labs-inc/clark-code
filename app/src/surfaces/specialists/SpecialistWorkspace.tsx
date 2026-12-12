@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import {
   AlertTriangle,
   Building2,
@@ -38,6 +40,7 @@ import {
 } from "../../lib/specialistCloud";
 import { cloudCreds, type CloudCreds } from "../../lib/cloudHistory";
 import { cn } from "../../lib/cn";
+import { FADE, accessibleMotion } from "../../lib/motion";
 import { codeKeyAccountBinding } from "../../lib/account";
 import { UpdatePill } from "../TopBar";
 import { SecurityButton } from "../SecurityPanel";
@@ -105,6 +108,7 @@ export function SpecialistWorkspace({
   const [serverAccess, setServerAccess] = useState<"unknown" | "ready" | "free" | "action_needed" | "organization_required" | "scope_lost" | "offline">("unknown");
   const [mobilePane, setMobilePane] = useState<"chat" | "canvas">("chat");
   const [canvasOpen, setCanvasOpen] = useState(false);
+  const reduceMotion = useReducedMotion();
   const definition = SPECIALISTS[active];
   const context = boundContext?.kind === active ? boundContext : contexts[active] ?? { kind: active };
   const preview = previewAccess();
@@ -378,27 +382,36 @@ export function SpecialistWorkspace({
         </div>
       </header>
 
-      {access !== "ready" ? (
-        <SpecialistAccessGate
-          key={`${active}:${access}`}
-          kind={active}
-          state={access}
-          onProductAction={() => {
-            if (accessCapability?.actionUrl) void openExternal(accessCapability.actionUrl);
-            else setSettingsOpen(true);
-          }}
-          onWorkspaceSetup={() => setSettingsOpen(true)}
-          onRetry={() => {
-            setServerAccess("unknown");
-            void productAccess.reload().catch(() => undefined);
-          }}
-        />
-      ) : active === "security" ? (
-        <div className="min-h-0 min-w-0 flex-1">
-          <ContextualConversation kind="security" onOpenArtifact={onOpenArtifact} />
-        </div>
-      ) : (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <AnimatePresence mode="wait" initial={false}>
+        {access !== "ready" ? (
+          <SpecialistAccessGate
+            key={`${active}:${access}`}
+            kind={active}
+            state={access}
+            onProductAction={() => {
+              if (accessCapability?.actionUrl) void openExternal(accessCapability.actionUrl);
+              else setSettingsOpen(true);
+            }}
+            onWorkspaceSetup={() => setSettingsOpen(true)}
+            onRetry={() => {
+              setServerAccess("unknown");
+              void productAccess.reload().catch(() => undefined);
+            }}
+          />
+        ) : active === "security" ? (
+          <m.div
+            key="security-ready"
+            {...accessibleMotion(FADE, reduceMotion)}
+            className="min-h-0 min-w-0 flex-1"
+          >
+            <ContextualConversation kind="security" onOpenArtifact={onOpenArtifact} />
+          </m.div>
+        ) : (
+          <m.div
+            key={`${active}-ready`}
+            {...accessibleMotion(FADE, reduceMotion)}
+            className="flex min-h-0 min-w-0 flex-1 flex-col"
+          >
             <div className={cn(
               "flex h-10 shrink-0 items-end px-3",
               canvasOpen ? "xl:justify-end" : "xl:h-0 xl:overflow-hidden",
@@ -471,8 +484,9 @@ export function SpecialistWorkspace({
                 {canvas}
               </section>
             </div>
-          </div>
-      )}
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

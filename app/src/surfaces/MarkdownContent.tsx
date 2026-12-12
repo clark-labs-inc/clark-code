@@ -128,7 +128,7 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   return (
     <div className="group/code relative">
       {html ? (
-        <div className="shiki-host" dangerouslySetInnerHTML={{ __html: html }} />
+        <div className="shiki-host fade-in" dangerouslySetInnerHTML={{ __html: html }} />
       ) : (
         <pre>{code}</pre>
       )}

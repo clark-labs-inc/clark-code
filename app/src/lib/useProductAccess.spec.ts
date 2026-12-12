@@ -83,7 +83,7 @@ vi.mock("react", () => ({
 }));
 vi.mock("./productAccess", () => ({ productAccessSnapshot }));
 
-import { useProductAccess } from "./useProductAccess";
+import { resetProductAccessCache, useProductAccess } from "./useProductAccess";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -108,6 +108,7 @@ function render(ownerKey: string) {
 
 beforeEach(() => {
   hooks.reset();
+  resetProductAccessCache();
   productAccessSnapshot.mockReset();
 });
 
@@ -140,5 +141,25 @@ describe("product access ownership", () => {
     first.resolve({ schema_version: 1, account: "one" });
     await flushPromises();
     expect(render("account-2").access).toEqual({ schema_version: 1, account: "two" });
+  });
+
+  it("reuses the active account's cached projection across remounts while still clearing on switch", async () => {
+    productAccessSnapshot.mockResolvedValue({ schema_version: 1, account: "one" });
+
+    render("account-1");
+    await flushPromises();
+    expect(render("account-1").access).toEqual({ schema_version: 1, account: "one" });
+
+    // Simulate unmounting and remounting SpecialistWorkspace for the same account.
+    hooks.reset();
+    const pendingRefresh = deferred<unknown>();
+    productAccessSnapshot.mockReturnValueOnce(pendingRefresh.promise);
+    const remounted = render("account-1");
+    expect(remounted.access).toEqual({ schema_version: 1, account: "one" });
+
+    // Switching to another account still drops the cached projection immediately.
+    const switched = render("account-2");
+    expect(switched.access).toBeNull();
+    expect(switched.loading).toBe(true);
   });
 });

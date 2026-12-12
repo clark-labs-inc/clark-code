@@ -14,6 +14,10 @@ async fn security_assistant_is_available_without_scan_contracts() {
     let body = catalog.read(&LocalExecutor, assistant).await.unwrap();
     assert!(body.contains("ordinary agent tools"));
     assert!(body.contains("research_rank"));
+    assert!(body.contains("security_poc_execute"));
+    assert!(body.contains("positive control"));
+    assert!(body.contains("negative control"));
+    assert!(body.contains("authorized scope"));
     assert!(catalog.resolve_name("security:security-scan").is_err());
     let blocks = vec![ContentBlock::text(
         "$security:assistant explain this design",

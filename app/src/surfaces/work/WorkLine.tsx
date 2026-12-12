@@ -15,6 +15,8 @@ import {
   DUR,
   EASE,
   REDUCED_EXIT,
+  TEXT_SWAP,
+  accessibleMotion,
 } from "../../lib/motion";
 import { useSessionStore } from "../../store/sessionStore";
 import { ResearchWork } from "./ResearchWork";
@@ -376,9 +378,17 @@ function WorkLineImpl({ call, active }: { call: ToolCall; active: boolean }) {
         </span>
       </button>
 
-      {active && !open && progressLine ? (
-        <div className="truncate pb-0.5 pl-[1.4rem] pr-2 text-xs text-ink-faint">{progressLine}</div>
-      ) : null}
+      <AnimatePresence mode="wait" initial={false}>
+        {active && !open && progressLine ? (
+          <m.div
+            key={progressLine}
+            {...accessibleMotion(TEXT_SWAP, reduce)}
+            className="truncate pb-0.5 pl-[1.4rem] pr-2 text-xs text-ink-faint"
+          >
+            {progressLine}
+          </m.div>
+        ) : null}
+      </AnimatePresence>
 
       <AnimatePresence initial={false}>
         {open && hasDetail && (

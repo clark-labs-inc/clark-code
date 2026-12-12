@@ -1,14 +1,18 @@
 import {
   ArrowUpRight,
+  Loader2,
   RefreshCw,
   Sparkles,
 } from "lucide-react";
+import { useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 
 import {
   projectedSpecialistAccess,
   specialistAccessCopy,
   type SpecialistKind,
 } from "../../lib/specialists";
+import { FADE, RISE_SMALL, accessibleMotion } from "../../lib/motion";
 import { useSessionStore } from "../../store/sessionStore";
 import { productModule } from "../../product/productModule";
 
@@ -44,6 +48,7 @@ export function SpecialistAccessGate({
 }) {
   const copy = specialistAccessCopy(state, kind);
   const signIn = useSessionStore((session) => session.signIn);
+  const reduceMotion = useReducedMotion();
   const Icon = productModule().specialistIcons?.[kind] ?? Sparkles;
   const action = () => runSpecialistGateAction(copy.action, {
     signIn: () => void signIn("google"),
@@ -52,10 +57,29 @@ export function SpecialistAccessGate({
     setupWorkspace: onWorkspaceSetup,
   });
 
+  if (state === "loading") {
+    return (
+      <m.div
+        data-qa={`specialist-gate-${kind}`}
+        key={state}
+        role="status"
+        aria-live="polite"
+        {...accessibleMotion(FADE, reduceMotion)}
+        className="flex min-h-0 flex-1 items-center justify-center bg-bg px-6 py-10"
+      >
+        <div className="flex items-center gap-2.5 text-sm text-ink-muted">
+          <Loader2 className="size-4 animate-[spin_1s_linear_infinite] text-accent" aria-hidden="true" />
+          <span>{copy.title}</span>
+        </div>
+      </m.div>
+    );
+  }
+
   return (
-    <div
+    <m.div
       data-qa={`specialist-gate-${kind}`}
       key={state}
+      {...accessibleMotion(RISE_SMALL, reduceMotion)}
       className="flex min-h-0 flex-1 items-center justify-center bg-bg px-6 py-10"
     >
       <div className="w-full max-w-lg border-y border-border px-8 py-10 text-center">
@@ -81,6 +105,6 @@ export function SpecialistAccessGate({
           </button>
         )}
       </div>
-    </div>
+    </m.div>
   );
 }

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
-import { AnimatePresence } from "motion/react";
-import { X, Pencil, Target, Sparkles } from "lucide-react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
+import { Loader2, X, Pencil, Target, Sparkles } from "lucide-react";
+import { FADE, accessibleMotion } from "../lib/motion";
 import { useSessionStore } from "../store/sessionStore";
 import type { QueuedMessage, SkillReferenceBlock } from "../store/sessionStore";
 import {
@@ -260,7 +262,11 @@ function ScopedComposer() {
   }, [draftConversationId, draftOwner]);
   useEffect(() => setProjFiles([]), [cwd, remote?.id]);
   const start = useSessionStore((s) => s.startSession);
+  const endSession = useSessionStore((s) => s.endSession);
   const connecting = useSessionStore((s) => s.connecting);
+  const opening = useSessionStore((s) => s.opening);
+  const reduceMotion = useReducedMotion();
+  const inlineStarting = !session && opening?.kind === "start" && !opening.remoteHost;
   const startBlocked = useSessionStore((s) => (s.session ? null : s.startBlockedReason()));
   const startError = useSessionStore((s) => (s.session ? null : s.error));
   const { dragging, dropTargetRef } = useFileDrop((files) => {
@@ -1113,7 +1119,7 @@ function ScopedComposer() {
               <ModelPill />
             )}
             <ComposerSendAction
-              submitting={submitting}
+              submitting={submitting || inlineStarting}
               busy={busy}
               editing={editTimelineIndex !== null}
               hasContent={hasContent}
@@ -1129,10 +1135,32 @@ function ScopedComposer() {
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {submitting ? "Sending message." : ""}
       </p>
+      <AnimatePresence initial={false}>
+        {inlineStarting && (
+          <m.div
+            key="inline-starting"
+            role="status"
+            aria-live="polite"
+            {...accessibleMotion(FADE, reduceMotion)}
+            className="conversation-column-width mx-auto mt-2 flex w-full items-center justify-between gap-2 px-1 text-xs text-ink-muted"
+          >
+            <span className="flex items-center gap-1.5">
+              <Loader2 className="size-3 animate-[spin_1s_linear_infinite] text-accent" aria-hidden="true" />
+              Starting session…
+            </span>
+            <button
+              type="button"
+              onClick={() => endSession()}
+              className="rounded px-1.5 py-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              Cancel
+            </button>
+          </m.div>
+        )}
+      </AnimatePresence>
       {/* One quiet status line: a connect failure (in red) wins over the
-          "what's missing" readiness hint. Connecting itself never shows here —
-          the OpeningScreen owns that state. */}
-      {!session && (startError || visibleStartBlocked) && (
+          "what's missing" readiness hint. */}
+      {!session && !inlineStarting && (startError || visibleStartBlocked) && (
         <p
           className={cn(
             "mx-auto mt-2 w-full px-1 text-xs",

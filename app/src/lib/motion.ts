@@ -48,10 +48,10 @@ export function workspaceNavigationMotion(reduce: boolean | null): {
 } {
   return {
     frames: reduce
-      ? [{ opacity: 0.96 }, { opacity: 1 }]
+      ? [{ opacity: 0.6 }, { opacity: 1 }]
       : [
-          { opacity: 0.96, transform: "translateX(3px)" },
-          { opacity: 1, transform: "translateX(0)" },
+          { opacity: 0.25, transform: "translate3d(0, 6px, 0)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
         ],
     options: {
       duration: (reduce ? DUR.fast : DUR.base) * 1000,
@@ -244,6 +244,19 @@ export function staggeredTransition(
   };
 }
 
+/** Quiet crossfade for inline status text swaps (activity labels, live tool
+ *  progress lines) so state updates transition smoothly instead of snapping. */
+export const TEXT_SWAP = {
+  initial: { opacity: 0, transform: "translate3d(0, 3px, 0)" },
+  animate: { opacity: 1, transform: "translate3d(0, 0, 0)" },
+  exit: {
+    opacity: 0,
+    transform: "translate3d(0, -2px, 0)",
+    transition: { duration: DUR.fast, ease: EASE.inOut },
+  },
+  transition: { duration: DUR.fast, ease: EASE.out },
+} satisfies MotionProps;
+
 /** Transcript text arrives more slowly than general UI chrome because it is a
  * reading surface. Values are milliseconds because Streamdown's API uses ms. */
 export const CHAT_TEXT_ANIMATION = {
@@ -251,8 +264,12 @@ export const CHAT_TEXT_ANIMATION = {
   duration: DUR.base * 1000,
   easing: "cubic-bezier(0.22, 1, 0.36, 1)",
   sep: "word",
-  stagger: 18,
+  stagger: 10,
 } as const;
+
+/** Hold Streamdown's animated spans briefly after the final token arrives so
+ * in-flight word fades finish naturally instead of snapping to static text. */
+export const STREAM_SETTLE_MS = DUR.base * 1000 + 80;
 
 /** Streaming text keeps a short simultaneous fade under reduced motion. Words
  * never ripple in one after another, but newly rendered text is not a hard cut. */

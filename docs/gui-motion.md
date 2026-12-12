@@ -60,10 +60,11 @@ Spread the full preset, then use the helpers for the parts that vary:
 - `staggeredTransition(reduce, index, perIndex = 0.04, overrides?)` — spreads
   normal entries across the shared cadence. Under reduce, rows fade together
   over 120 ms with no stagger.
-- `workspaceNavigationMotion(reduce)` — a 200 ms, 3 px navigation cue starting
-  at 96% opacity, so the workspace never flashes blank. Under reduce it uses
-  only a 120 ms opacity cue. `WorkspaceStage` owns cancellation during rapid
-  navigation and never restarts the cue for streamed content updates.
+- `workspaceNavigationMotion(reduce)` — a 200 ms, 6 px rise starting at 25%
+  opacity so screen changes feel smooth without flashing blank. Under reduce it
+  uses only a 120 ms opacity cue (60% → 100%). `WorkspaceStage` owns
+  cancellation during rapid navigation and never restarts the cue for streamed
+  content updates.
 - `REDUCED_EXIT` — `{ opacity: 0, transition: { duration: fast } }`, for the
   small number of bespoke surfaces that spread their own props and must keep the
   reduced-motion fade-out exit.

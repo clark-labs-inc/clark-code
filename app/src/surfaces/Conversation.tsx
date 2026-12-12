@@ -39,7 +39,7 @@ import { SideQuestionCard } from "./SideQuestionCard";
 import { GoalWorkSummary } from "./GoalWorkSummary";
 import { ProviderIncidentCard } from "./ProviderIncidentCard";
 import { SpecialistConversationPresentationCard } from "./specialists/SpecialistConversationShowcase";
-import { ConversationActivity } from "./ConversationActivity";
+import { ConversationActivity, ConversationLoadingSkeleton } from "./ConversationActivity";
 import type { Artifact, ToolCall, TranscriptPage } from "../core-bridge/types";
 import { effectiveModelSettings, isIncludedCodingModel } from "../lib/localAgent";
 import { specialistPresentationFromPayload } from "../lib/specialistPresentation";
@@ -91,6 +91,9 @@ export function Conversation({
   const reduce = useReducedMotion();
   const snapshot = useSessionStore((s) => s.snapshot);
   const session = useSessionStore((s) => s.session);
+  const loadingHistory = useSessionStore(
+    (s) => s.opening?.kind === "open" && s.opening.id === s.session?.id,
+  );
   const approvalPolicy = useSessionStore((s) => s.approvalPolicy);
   const approvalPolicies = useSessionStore((s) => s.approvalPolicies);
   const includedModel = useSessionStore((s) =>
@@ -231,7 +234,13 @@ export function Conversation({
       const calls = block.ids
         .map((id) => toolCalls[id])
         .filter(Boolean) as ToolCall[];
-      return <WorkBlock key={`${sessionId}:${block.key}`} calls={calls} />;
+      return (
+        <WorkBlock
+          key={`${sessionId}:${block.key}`}
+          calls={calls}
+          animateEntry={historyEnd === null && enteringRows.has(block.key)}
+        />
+      );
     }
     const { item } = block;
     if (item.item === "message") {
@@ -324,9 +333,17 @@ export function Conversation({
       >
         <div ref={contentRef} className="conversation-column-width mx-auto flex w-full flex-col gap-3 px-5 py-5">
         {visible.length === 0 && !showPending && (
-          <p className="py-10 text-center text-sm text-ink-faint">
-            Ask the agent anything — file work, web research, and computer use show up here as it works.
-          </p>
+          loadingHistory ? (
+            <ConversationLoadingSkeleton />
+          ) : (
+            <m.p
+              key="empty-conversation"
+              {...accessibleMotion(FADE, reduce)}
+              className="py-10 text-center text-sm text-ink-faint"
+            >
+              Ask the agent anything — file work, web research, and computer use show up here as it works.
+            </m.p>
+          )
         )}
 
         {(hasEarlier || remoteBeforeIndex > 0) && (

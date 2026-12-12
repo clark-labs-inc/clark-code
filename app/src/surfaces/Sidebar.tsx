@@ -615,9 +615,17 @@ export function Sidebar() {
         </div>
 
         {conversations.length === 0 && groups.length === 0 ? (
-          <p className="px-1 py-6 text-center text-sm text-ink-faint">
-            {conversationsLoading ? "Loading conversations…" : "Add a project folder, or choose New chat to get started."}
-          </p>
+          conversationsLoading ? (
+            <div role="status" aria-label="Loading conversations" className="fade-in space-y-2 px-2 py-3">
+              <div className="skeleton h-6 w-3/4 rounded-md" />
+              <div className="skeleton h-6 w-5/6 rounded-md" />
+              <div className="skeleton h-6 w-2/3 rounded-md" />
+            </div>
+          ) : (
+            <p className="px-1 py-6 text-center text-sm text-ink-faint">
+              Add a project folder, or choose New chat to get started.
+            </p>
+          )
         ) : visible.length === 0 && groups.length === 0 ? (
           <p className="px-1 py-6 text-center text-sm text-ink-faint">
             No projects or chats match “{filter}”.

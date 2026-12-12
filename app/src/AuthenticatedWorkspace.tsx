@@ -1,10 +1,12 @@
 import { AccountConnectionStatus } from "./surfaces/AccountConnectionStatus";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AnimatePresence } from "motion/react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { useSessionStore } from "./store/sessionStore";
 import { useFanOutStore } from "./store/fanOutStore";
 import { useHotkeys } from "./lib/hotkeys";
+import { SLIDE_RIGHT, accessibleMotion } from "./lib/motion";
 import type { TextSize } from "./lib/useTextSize";
 import type { InterfaceContrast } from "./lib/useAppearance";
 import { TopBar } from "./surfaces/TopBar";
@@ -82,8 +84,16 @@ export default function AuthenticatedWorkspace({
 }) {
   const session = useSessionStore((state) => state.session);
   const activeSpecialist = useSpecialistStore((state) => state.active);
+  const reduceMotion = useReducedMotion();
+  // Local session starts keep the start/specialist screen and composer mounted
+  // inline so submitting a first prompt never flashes blank or unmounts the
+  // composer. Full-pane OpeningScreen is reserved for slow remote connections
+  // or cold opens that have no preview session metadata yet.
   const openingScreen = useSessionStore(
-    (state) => state.opening !== null && state.session?.id !== state.opening.id,
+    (state) =>
+      state.opening !== null
+      && state.session?.id !== state.opening.id
+      && (state.opening.kind !== "start" || state.opening.remoteHost !== null),
   );
   const unavailableConversation = useSessionStore(
     (state) => state.unavailableConversation !== null,
@@ -251,72 +261,80 @@ export default function AuthenticatedWorkspace({
     }
   };
 
-  const detailsPanel = sidePanelOpen && (
-    <>
-      <div
-        role="separator"
-        aria-label="Resize details panel"
-        aria-orientation="vertical"
-        aria-valuemin={MIN_ARTIFACT_PANEL_WIDTH}
-        aria-valuemax={Math.max(
-          MIN_ARTIFACT_PANEL_WIDTH,
-          splitPaneWidth - MIN_CONVERSATION_PANEL_WIDTH,
-        )}
-        aria-valuenow={sidePanelWidth}
-        tabIndex={0}
-        title="Drag to resize details panel · Double-click to reset"
-        onDoubleClick={() => {
-          const width = constrainArtifactPanelWidth(
-            DEFAULT_ARTIFACT_PANEL_WIDTH,
-            splitPaneRef.current?.clientWidth ??
-              DEFAULT_ARTIFACT_PANEL_WIDTH + MIN_CONVERSATION_PANEL_WIDTH,
-          );
-          if (subagentsOpen) setSubagentsPanelWidth(480);
-          else {
-            setArtifactPanelWidth(width);
-            saveArtifactPanelWidth(width);
-          }
-        }}
-        onKeyDown={handleSidePanelResizeKey}
-        onMouseDown={handleSidePanelResizeStart}
-        className="group relative z-20 hidden w-2 shrink-0 touch-none cursor-col-resize outline-none xl:block"
-      >
-        <span
-          className={`absolute inset-y-0 left-1/2 w-px -translate-x-1/2 transition-colors ${
-            resizingArtifactPanel
-              ? "bg-accent"
-              : "bg-border-subtle group-hover:bg-accent/70 group-focus-visible:bg-accent"
-          }`}
-        />
-      </div>
-      <div className="flex min-w-0 flex-1 xl:flex-none" style={{ width: sidePanelWidth }}>
-        <PanelErrorBoundary
-          title="Details panel needs to restart"
-          resetKey={subagentsOpen ? "subagents" : activeArtifactId}
-          onDismiss={() => {
-            closeSubagents();
-            closeArtifactPanel();
-          }}
+  const detailsPanel = (
+    <AnimatePresence initial={false}>
+      {sidePanelOpen && (
+        <m.div
+          key="details-panel"
+          {...accessibleMotion(SLIDE_RIGHT, reduceMotion)}
+          className="flex min-h-0 min-w-0 flex-1 xl:flex-none"
         >
-          <Suspense fallback={<div className="min-w-0 flex-1 bg-bg-elevated" />}>
-            {subagentsOpen ? (
-              <SubagentsInspector />
-            ) : activeArtifactId ? (
-              <ArtifactWorkspace
-                activeArtifactId={activeArtifactId}
-                selectedArtifact={selectedArtifact}
-                conversationTitle={conversationTitle ?? "Current conversation"}
-                onSelect={setActiveArtifactId}
-                onClose={closeArtifactPanel}
-                onJumpToSource={jumpToSource}
-              />
-            ) : (
-              <ArtifactWorkspaceEmpty onClose={closeArtifactPanel} />
+          <div
+            role="separator"
+            aria-label="Resize details panel"
+            aria-orientation="vertical"
+            aria-valuemin={MIN_ARTIFACT_PANEL_WIDTH}
+            aria-valuemax={Math.max(
+              MIN_ARTIFACT_PANEL_WIDTH,
+              splitPaneWidth - MIN_CONVERSATION_PANEL_WIDTH,
             )}
-          </Suspense>
-        </PanelErrorBoundary>
-      </div>
-    </>
+            aria-valuenow={sidePanelWidth}
+            tabIndex={0}
+            title="Drag to resize details panel · Double-click to reset"
+            onDoubleClick={() => {
+              const width = constrainArtifactPanelWidth(
+                DEFAULT_ARTIFACT_PANEL_WIDTH,
+                splitPaneRef.current?.clientWidth ??
+                  DEFAULT_ARTIFACT_PANEL_WIDTH + MIN_CONVERSATION_PANEL_WIDTH,
+              );
+              if (subagentsOpen) setSubagentsPanelWidth(480);
+              else {
+                setArtifactPanelWidth(width);
+                saveArtifactPanelWidth(width);
+              }
+            }}
+            onKeyDown={handleSidePanelResizeKey}
+            onMouseDown={handleSidePanelResizeStart}
+            className="group relative z-20 hidden w-2 shrink-0 touch-none cursor-col-resize outline-none xl:block"
+          >
+            <span
+              className={`absolute inset-y-0 left-1/2 w-px -translate-x-1/2 transition-colors ${
+                resizingArtifactPanel
+                  ? "bg-accent"
+                  : "bg-border-subtle group-hover:bg-accent/70 group-focus-visible:bg-accent"
+              }`}
+            />
+          </div>
+          <div className="flex min-w-0 flex-1 xl:flex-none" style={{ width: sidePanelWidth }}>
+            <PanelErrorBoundary
+              title="Details panel needs to restart"
+              resetKey={subagentsOpen ? "subagents" : activeArtifactId}
+              onDismiss={() => {
+                closeSubagents();
+                closeArtifactPanel();
+              }}
+            >
+              <Suspense fallback={<div className="min-w-0 flex-1 bg-bg-elevated" />}>
+                {subagentsOpen ? (
+                  <SubagentsInspector />
+                ) : activeArtifactId ? (
+                  <ArtifactWorkspace
+                    activeArtifactId={activeArtifactId}
+                    selectedArtifact={selectedArtifact}
+                    conversationTitle={conversationTitle ?? "Current conversation"}
+                    onSelect={setActiveArtifactId}
+                    onClose={closeArtifactPanel}
+                    onJumpToSource={jumpToSource}
+                  />
+                ) : (
+                  <ArtifactWorkspaceEmpty onClose={closeArtifactPanel} />
+                )}
+              </Suspense>
+            </PanelErrorBoundary>
+          </div>
+        </m.div>
+      )}
+    </AnimatePresence>
   );
 
   useHotkeys([

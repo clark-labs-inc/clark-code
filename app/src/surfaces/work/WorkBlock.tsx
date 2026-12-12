@@ -1,18 +1,35 @@
 import { memo } from "react";
+import { useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import { WorkLine } from "./WorkLine";
 import { ComputerUseLiveCard, isComputerUseCall } from "./ComputerUseLiveCard";
 import { sameContentBlocks } from "../../lib/contentBlocks";
 import { summarizeEdits } from "../../lib/diff";
+import { FADE, accessibleMotion } from "../../lib/motion";
 import type { ToolCall } from "../../core-bridge/types";
 
 /** A contiguous run of agent tool calls + a git-style edit summary. Memoized so
  *  the (often expensive) diff summarization isn't recomputed on every streamed
  *  token of a *later* message — only when these calls themselves change. */
-function WorkBlockImpl({ calls }: { calls: ToolCall[] }) {
+function WorkBlockImpl({
+  calls,
+  animateEntry = false,
+}: {
+  calls: ToolCall[];
+  animateEntry?: boolean;
+}) {
+  const reduce = useReducedMotion();
+  const entryMotion = accessibleMotion(FADE, reduce);
   const edits = summarizeEdits(calls);
   const computerCalls = calls.filter(isComputerUseCall);
   return (
-    <div className="flex flex-col gap-1" data-clark-work-receipt="true">
+    <m.div
+      initial={animateEntry ? entryMotion.initial : false}
+      animate={entryMotion.animate}
+      transition={entryMotion.transition}
+      className="flex flex-col gap-1"
+      data-clark-work-receipt="true"
+    >
       {computerCalls.length > 0 && <ComputerUseLiveCard calls={computerCalls} />}
       {calls.map((call) => (
         <WorkLine key={call.id} call={call} active={call.status === "in_progress"} />
@@ -29,7 +46,7 @@ function WorkBlockImpl({ calls }: { calls: ToolCall[] }) {
           </span>
         </div>
       )}
-    </div>
+    </m.div>
   );
 }
 
@@ -52,4 +69,7 @@ function sameCalls(a: ToolCall[], b: ToolCall[]): boolean {
   return true;
 }
 
-export const WorkBlock = memo(WorkBlockImpl, (a, b) => sameCalls(a.calls, b.calls));
+export const WorkBlock = memo(
+  WorkBlockImpl,
+  (a, b) => a.animateEntry === b.animateEntry && sameCalls(a.calls, b.calls),
+);
