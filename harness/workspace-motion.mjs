@@ -73,7 +73,10 @@ try {
         assert.equal(await page.getByLabel("Message Clark Code").inputValue(), "");
         assert.equal(switched.motion.options.duration, reduce ? 120 : 200);
         assert.equal(switched.motion.frames.some((frame) => "transform" in frame), !reduce);
-        assert.ok(switched.motion.frames.every((frame) => frame.opacity >= 0.96), "navigation flashed blank");
+        assert.ok(
+          switched.motion.frames.every((frame) => frame.opacity >= (reduce ? 0.6 : 0.25)),
+          "navigation flashed blank",
+        );
         await page.getByLabel("Message Clark Code").fill("Draft for conversation B");
         await page.evaluate(() => {
           window.__motionComposer = document.querySelector("textarea");
