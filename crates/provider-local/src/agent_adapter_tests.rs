@@ -59,10 +59,37 @@ fn tool_title_describes_file_and_web_activity() {
         "Read src/main.rs"
     );
     assert_eq!(
+        tool_title("list_dir", &json!({"path":"."})),
+        "Listing project files"
+    );
+    assert_eq!(tool_title("list_dir", &json!({"path":"src"})), "List src");
+    assert_eq!(
         tool_title("web_fetch", &json!({"url":"https://example.com/docs"})),
         "Read https://example.com/docs"
     );
     assert_eq!(tool_title("web_fetch", &json!({})), "Reading a web page");
+    assert_eq!(
+        tool_title("web_search", &json!({"query":"vodka 0.7.0"})),
+        "Search web for vodka 0.7.0"
+    );
+    assert_eq!(
+        tool_title("tool_search", &json!({"query":"research"})),
+        "Finding tools for research"
+    );
+    assert_eq!(
+        tool_title("research_rank", &json!({})),
+        "Ranking research leads"
+    );
+    assert_eq!(
+        tool_title("security_poc_execute", &json!({})),
+        "Running PoC verification"
+    );
+    assert_eq!(
+        tool_title("security_scan_contract", &json!({})),
+        "Running security scan"
+    );
+    assert_eq!(tool_title("deliver_files", &json!({})), "Delivering files");
+    assert_eq!(tool_title("memory_recall", &json!({})), "Recalling memory");
     assert_eq!(
         tool_title("read_skill", &json!({"skill":"github:gh-fix-ci"})),
         "Read skill github:gh-fix-ci"

@@ -36,9 +36,18 @@ fn platform_activity(name: &str, prefix: &str, label: &str) -> Option<String> {
 pub(super) fn tool_title(name: &str, args: &Value) -> String {
     match name {
         "web_fetch" => activity_with_argument(args, "url", "Read", "Reading a web page"),
+        "web_search" => {
+            activity_with_argument(args, "query", "Search web for", "Searching the web")
+        }
+        "tool_search" => {
+            activity_with_argument(args, "query", "Finding tools for", "Finding tools")
+        }
         "read_file" => activity_with_argument(args, "path", "Read", "Reading a file"),
         "read_skill" => activity_with_argument(args, "skill", "Read skill", "Reading a skill"),
-        "list_dir" => activity_with_argument(args, "path", "List", "Listing files"),
+        "list_dir" => match argument(args, "path") {
+            Some("." | "./") | None => "Listing project files".to_string(),
+            _ => activity_with_argument(args, "path", "List", "Listing project files"),
+        },
         "glob" => activity_with_argument(args, "pattern", "Find files matching", "Finding files"),
         "grep" => activity_with_argument(args, "pattern", "Search for", "Searching files"),
         "write_file" => activity_with_argument(args, "path", "Write", "Writing a file"),
@@ -74,6 +83,13 @@ pub(super) fn tool_title(name: &str, args: &Value) -> String {
             Some("forget") => "Forgetting memory".to_string(),
             _ => "Working with memory".to_string(),
         },
+        "memory_recall" => "Recalling memory".to_string(),
+        "research_rank" => "Ranking research leads".to_string(),
+        "research_tree" => "Exploring research tree".to_string(),
+        "research_tree_status" => "Checking research progress".to_string(),
+        "security_scan_contract" => "Running security scan".to_string(),
+        "security_poc_execute" => "Running PoC verification".to_string(),
+        "deliver_files" => "Delivering files".to_string(),
         "delegate_read_only" => "Delegating an investigation".to_string(),
         "resolve_delegation" => "Reviewing delegated results".to_string(),
         "delegate_coding_workstreams" => "parallel coding workstreams".to_string(),
