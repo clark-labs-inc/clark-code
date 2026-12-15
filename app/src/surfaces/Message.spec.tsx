@@ -170,4 +170,25 @@ describe("assistant message actions", () => {
     // is already available, especially for a long answer delivered at once.
     expect(assistant).not.toContain('data-sd-animate="true"');
   });
+
+  it("renders user and system messages with dir=auto for Arabic and Farsi text", () => {
+    const user = renderToStaticMarkup(
+      <Message
+        role="user"
+        blocks={[{ type: "text", text: "سلام، لطفا کمک کنید" }]}
+        timelineIndex={0}
+      />,
+    );
+    const system = renderToStaticMarkup(
+      <Message
+        role="system"
+        blocks={[{ type: "text", text: "مرحبا من النظام" }]}
+        timelineIndex={1}
+      />,
+    );
+
+    expect(user).toContain('dir="auto"');
+    expect(system).toContain('dir="auto"');
+    expect(system).toContain("border-s-2 border-border ps-3");
+  });
 });

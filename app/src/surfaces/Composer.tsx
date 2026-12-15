@@ -1068,6 +1068,7 @@ function ScopedComposer() {
 
         <textarea
           ref={taRef}
+          dir="auto"
           value={value}
           onChange={(e) => {
             setDraftValue(e.target.value);

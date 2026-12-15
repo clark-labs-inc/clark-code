@@ -211,7 +211,7 @@ function MessageImpl({
             )}
             <CopyButton text={body} label="Copy message" className="size-7" />
           </div>
-          <div className="max-w-[80%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-br-md border border-border-subtle bg-bg-tertiary px-3.5 py-1.5 text-sm text-ink">
+          <div dir="auto" className="max-w-[80%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-br-md border border-border-subtle bg-bg-tertiary px-3.5 py-1.5 text-sm text-ink">
             {attachments.length > 0 && (
               <div className={body ? "mb-1.5" : ""}>
                 <UserAttachments blocks={attachments} />
@@ -224,7 +224,7 @@ function MessageImpl({
     }
     if (role === "system") {
       return (
-        <div className="border-l-2 border-border pl-3 text-sm italic text-ink-muted">{body}</div>
+        <div dir="auto" className="border-s-2 border-border ps-3 text-sm italic text-ink-muted">{body}</div>
       );
     }
     // Assistant: full-width text (no avatar), split into answer and narration

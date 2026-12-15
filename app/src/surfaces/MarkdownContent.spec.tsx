@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { MarkdownContent } from "./MarkdownContent";
+import { MARKDOWN_CLASSES, MarkdownContent } from "./MarkdownContent";
 import { useSessionStore } from "../store/sessionStore";
 
 describe("MarkdownContent", () => {
@@ -91,9 +91,9 @@ describe("MarkdownContent", () => {
       expect(markup).toContain('class="markdown-data-table"');
       expect(markup).toContain("<thead>");
       expect(markup).toContain("<tbody>");
-      expect(markup).toContain("<th>Field</th>");
-      expect(markup).toContain("<td>Vendor ID</td>");
-      expect(markup).toContain("<code>0x17E9</code>");
+      expect(markup).toContain('<th dir="auto">Field</th>');
+      expect(markup).toContain('<td dir="auto">Vendor ID</td>');
+      expect(markup).toContain('<code dir="ltr">0x17E9</code>');
     }
 
     const incompleteMarkup = renderToStaticMarkup(
@@ -102,6 +102,36 @@ describe("MarkdownContent", () => {
       </MarkdownContent>,
     );
     expect(incompleteMarkup).toContain('data-markdown-table="true"');
-    expect(incompleteMarkup).toContain("<td>Vendor ID</td>");
+    expect(incompleteMarkup).toContain('<td dir="auto">Vendor ID</td>');
+  });
+
+  it("sets per-block dir=auto for Arabic and Farsi text while keeping code dir=ltr", () => {
+    const markdown = [
+      "# مرحبا بكم",
+      "",
+      "این یک متن آزمایشی به زبان فارسی است.",
+      "",
+      "- مورد اول",
+      "",
+      "> اقتباس عربي",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+    ].join("\n");
+
+    const markup = renderToStaticMarkup(
+      <MarkdownContent>{markdown}</MarkdownContent>,
+    );
+
+    expect(markup).toContain('<h1 dir="auto">مرحبا بكم</h1>');
+    expect(markup).toContain('<p dir="auto">این یک متن آزمایشی به زبان فارسی است.</p>');
+    expect(markup).toContain('<ul dir="auto">');
+    expect(markup).toContain('<li dir="auto">مورد اول</li>');
+    expect(markup).toContain('<blockquote dir="auto">');
+    expect(markup).toContain('<div dir="ltr" class="group/code relative">');
+    expect(MARKDOWN_CLASSES).toContain("[&_ul]:ps-5");
+    expect(MARKDOWN_CLASSES).toContain("[&_blockquote]:border-s-2");
+    expect(MARKDOWN_CLASSES).toContain("[&_blockquote]:ps-3");
   });
 });

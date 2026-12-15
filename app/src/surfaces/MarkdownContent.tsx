@@ -7,6 +7,8 @@ import {
   useEffect,
   useRef,
   useState,
+  type ComponentPropsWithoutRef,
+  type ElementType,
   type HTMLAttributes,
   type ReactNode,
 } from "react";
@@ -29,12 +31,12 @@ import { Mermaid } from "./work/Mermaid";
 
 export const MARKDOWN_CLASSES =
   "text-ink-secondary [&_p]:my-3 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 " +
-  "[&_ul]:my-2.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:marker:text-ink-faint [&_ol]:my-2.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:marker:text-ink-faint [&_li]:my-1 " +
+  "[&_ul]:my-2.5 [&_ul]:list-disc [&_ul]:ps-5 [&_ul]:marker:text-ink-faint [&_ol]:my-2.5 [&_ol]:list-decimal [&_ol]:ps-5 [&_ol]:marker:text-ink-faint [&_li]:my-1 " +
   "[&_h1]:mb-1.5 [&_h1]:mt-5 [&_h1]:text-lg [&_h1]:font-semibold [&_h1]:tracking-tight [&_h1]:text-ink [&_h2]:mb-1.5 [&_h2]:mt-5 [&_h2]:font-semibold [&_h2]:tracking-tight [&_h2]:text-ink [&_h3]:mb-1 [&_h3]:mt-4 [&_h3]:font-semibold [&_h3]:text-ink " +
   "[&_a]:text-ink [&_a]:underline [&_a]:decoration-ink-faint [&_a]:underline-offset-2 hover:[&_a]:decoration-ink [&_strong]:font-semibold [&_strong]:text-ink " +
   "[&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:border [&_pre]:border-border-subtle [&_pre]:bg-bg-sunken [&_pre]:p-3 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:leading-relaxed [&_pre>code]:bg-transparent [&_pre>code]:p-0 [&_pre>code]:border-0 " +
   "[&_:not(pre)>code]:text-ink-secondary " +
-  "[&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-3 [&_blockquote]:text-ink-muted " +
+  "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-3 [&_blockquote]:text-ink-muted " +
   "[&_table]:w-full [&_table]:table-fixed [&_th]:break-words [&_td]:break-words [&_td]:overflow-wrap-anywhere";
 
 function codeFromPreChild(child: ReactNode): { lang?: string; code: string } | null {
@@ -126,7 +128,7 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   }, [code, lang, resolved, streaming]);
 
   return (
-    <div className="group/code relative">
+    <div dir="ltr" className="group/code relative">
       {html ? (
         <div className="shiki-host fade-in" dangerouslySetInnerHTML={{ __html: html }} />
       ) : (
@@ -150,40 +152,51 @@ function MarkdownParagraph({ children, ...props }: HTMLAttributes<HTMLParagraphE
   if (content.length === 1 && isValidElement(content[0]) && content[0].type === MarkdownImage) {
     return <Fragment>{children}</Fragment>;
   }
-  return <p {...props}>{children}</p>;
+  return <p dir="auto" {...props}>{children}</p>;
+}
+
+function autoDirTag<
+  Tag extends "ol" | "ul" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th" | "td" | "blockquote",
+>(tag: Tag) {
+  return ({ node: _node, ...props }: ComponentPropsWithoutRef<Tag> & { node?: unknown }) => {
+    const Element = tag as ElementType;
+    return <Element dir="auto" {...props} />;
+  };
 }
 
 function components(diagrams: boolean): StreamdownComponents {
   // Keep native semantic tags explicit: Streamdown's defaults may substitute
   // styled primitives, which changes both accessibility and inherited CSS.
+  // Use per-block `dir="auto"` on prose/list/table cells so Arabic & Farsi
+  // blocks lay out RTL while keeping code fences/inline code `dir="ltr"`.
   return {
     p: ({ node: _node, ...props }) => <MarkdownParagraph {...props} />,
     section: "section",
-    ol: "ol",
-    ul: "ul",
-    li: "li",
+    ol: autoDirTag("ol"),
+    ul: autoDirTag("ul"),
+    li: autoDirTag("li"),
     hr: "hr",
     strong: "strong",
-    h1: "h1",
-    h2: "h2",
-    h3: "h3",
-    h4: "h4",
-    h5: "h5",
-    h6: "h6",
+    h1: autoDirTag("h1"),
+    h2: autoDirTag("h2"),
+    h3: autoDirTag("h3"),
+    h4: autoDirTag("h4"),
+    h5: autoDirTag("h5"),
+    h6: autoDirTag("h6"),
     thead: "thead",
     tbody: "tbody",
     tr: "tr",
-    th: "th",
-    td: "td",
-    blockquote: "blockquote",
-    code: "code",
+    th: autoDirTag("th"),
+    td: autoDirTag("td"),
+    blockquote: autoDirTag("blockquote"),
+    code: ({ node: _node, ...props }) => <code dir="ltr" {...props} />,
     img: ({ node: _node, ...props }) => <MarkdownImage {...props} />,
     sup: "sup",
     sub: "sub",
     a: ({ node: _node, ...props }) => <MarkdownLink {...props} />,
     pre: ({ node: _node, children }) => {
       const parsed = codeFromPreChild(children);
-      if (!parsed) return <pre>{children}</pre>;
+      if (!parsed) return <pre dir="ltr">{children}</pre>;
       if (diagrams && parsed.lang && /mermaid/i.test(parsed.lang)) {
         return <Mermaid code={parsed.code} />;
       }
