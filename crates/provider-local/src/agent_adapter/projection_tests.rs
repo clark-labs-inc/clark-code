@@ -418,3 +418,39 @@ async fn desktop_sink_captures_only_canonical_completed_turns() {
     assert_eq!(completed.snapshot(), vec![user, assistant, tool_result]);
     assert!(completed.has_final_answer());
 }
+
+#[tokio::test]
+async fn tool_execution_update_emits_tool_call_update_without_duplicate_trace() {
+    let (send, receive) = async_channel::unbounded();
+    let sink = DesktopEventSink::new(
+        send,
+        RunId::new("run-1"),
+        Arc::new(ToolRegistry::new(None)),
+        None,
+    );
+
+    ca::EventSink::emit(
+        &sink,
+        ca::AgentEvent::ToolExecutionUpdate {
+            tool_call_id: "call-1".into(),
+            tool_name: "bash".into(),
+            partial: ca::ToolResult::text("line 1\n"),
+        },
+    )
+    .await;
+
+    let events = std::iter::from_fn(|| receive.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, desktop::AgentEvent::ToolCallUpdate { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, desktop::AgentEvent::Trace { .. })),
+        "ToolExecutionUpdate must not emit a duplicate Trace event"
+    );
+}

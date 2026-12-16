@@ -1259,5 +1259,61 @@ fn legacy_cloud_plan_normalizes_in_the_shared_projection_core() {
     assert!(serde_json::from_value::<Snapshot>(normalized).is_ok());
 }
 
+#[test]
+fn live_tool_output_merges_and_caps_streaming_text_chunks() {
+    let id = ToolCallId::new("call-noisy");
+    let mut events = vec![AgentEvent::ToolCall {
+        run: run(),
+        call: ToolCall {
+            id: id.clone(),
+            tool_name: Some("bash".into()),
+            title: "Run game".into(),
+            kind: ToolKind::Execute,
+            status: ToolStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            streamed_input: String::new(),
+            progress: None,
+        },
+    }];
+    let chunk = format!("frame {}\r\n", "x".repeat(120));
+    for _ in 0..800 {
+        events.push(AgentEvent::ToolCallUpdate {
+            run: run(),
+            id: id.clone(),
+            patch: ToolCallPatch {
+                status: Some(ToolStatus::InProgress),
+                append_content: vec![ContentBlock::text(chunk.clone())],
+                ..Default::default()
+            },
+        });
+    }
+    let live = reduce_all(&events);
+    let tc = &live.tool_calls[&id];
+    assert_eq!(tc.content.len(), 1, "consecutive text chunks should merge into one block");
+    let ContentBlock::Text { text } = &tc.content[0] else {
+        panic!("expected text block");
+    };
+    assert!(text.starts_with("[earlier output truncated]\n"));
+    assert!(text.len() <= crate::projection::MAX_LIVE_TOOL_OUTPUT_BYTES + 64);
+
+    let done = reduce_all(
+        events.iter().chain(std::iter::once(&AgentEvent::ToolCallUpdate {
+            run: run(),
+            id: id.clone(),
+            patch: ToolCallPatch {
+                status: Some(ToolStatus::Completed),
+                replace_content: Some(vec![ContentBlock::text("exit_code: 0")]),
+                ..Default::default()
+            },
+        })),
+    );
+    assert_eq!(
+        done.tool_calls[&id].content,
+        vec![ContentBlock::text("exit_code: 0")]
+    );
+}
+
 #[path = "projection_tests/projection_extended.rs"]
 mod projection_extended;

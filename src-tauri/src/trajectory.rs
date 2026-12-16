@@ -217,20 +217,29 @@ impl CloudTrajectoryClient {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let request = AppendRequest {
-            conversation: Conversation {
-                title: self.config.title.clone(),
-                provider: self.config.provider.clone(),
-                project: self.config.project.clone(),
-                repository_fingerprint: self.config.repository_fingerprint.clone(),
-                remote_host: self.config.remote_host.clone(),
-                mode: self.config.mode.clone(),
-            },
-            events: records,
+        let conversation = Conversation {
+            title: self.config.title.clone(),
+            provider: self.config.provider.clone(),
+            project: self.config.project.clone(),
+            repository_fingerprint: self.config.repository_fingerprint.clone(),
+            remote_host: self.config.remote_host.clone(),
+            mode: self.config.mode.clone(),
         };
-        let batch = self.outbox.enqueue(&request).await?;
+        let mut last_local_seq = 0;
+        for chunk in records.chunks(MAX_CLOUD_APPEND_EVENTS) {
+            let request = AppendRequest {
+                conversation: conversation.clone(),
+                events: chunk.to_vec(),
+            };
+            let batch = self.outbox.enqueue(&request).await?;
+            last_local_seq = batch.local_seq;
+        }
         self.trigger_flush();
-        Ok(batch.local_seq)
+        Ok(last_local_seq)
+    }
+
+    pub(crate) fn flush_pending_in_background(&self) {
+        self.trigger_flush();
     }
 
     fn trigger_flush(&self) {
@@ -297,10 +306,15 @@ impl CloudTrajectoryClient {
     }
 
     async fn flush_pending(&self) -> Result<(), String> {
-        let deliveries = coalesce_pending_batches(self.outbox.pending().await?)?;
-        for delivery in deliveries {
+        let plan = plan_pending_flush(self.outbox.pending().await?)?;
+        if !plan.empty_batch_ids.is_empty() {
+            self.outbox.acknowledge_many(&plan.empty_batch_ids).await?;
+        }
+        for delivery in plan.deliveries {
             self.deliver(&delivery.request).await?;
-            self.outbox.acknowledge_many(&delivery.batch_ids).await?;
+            if !delivery.batch_ids.is_empty() {
+                self.outbox.acknowledge_many(&delivery.batch_ids).await?;
+            }
         }
         Ok(())
     }
@@ -370,53 +384,106 @@ impl CloudTrajectoryClient {
     }
 }
 
-fn coalesce_pending_batches(
-    batches: Vec<outbox::PendingBatch>,
-) -> Result<Vec<PendingDelivery>, String> {
+struct PendingFlushPlan {
+    empty_batch_ids: Vec<String>,
+    deliveries: Vec<PendingDelivery>,
+}
+
+fn split_batch_if_oversized(
+    batch: outbox::PendingBatch,
+) -> Result<Vec<(AppendRequest, Option<String>, usize)>, String> {
+    let total_bytes = serde_json::to_vec(&batch.request)
+        .map_err(|error| format!("serialize pending trajectory batch: {error}"))?
+        .len();
+    if batch.request.events.len() <= MAX_CLOUD_APPEND_EVENTS
+        && total_bytes <= MAX_CLOUD_APPEND_JSON_BYTES
+    {
+        return Ok(vec![(batch.request, Some(batch.batch_id), total_bytes)]);
+    }
+
+    let conversation_overhead = serde_json::to_vec(&AppendRequest {
+        conversation: batch.request.conversation.clone(),
+        events: Vec::new(),
+    })
+    .map_err(|error| format!("serialize pending trajectory conversation: {error}"))?
+    .len();
+
+    let mut chunks = Vec::new();
+    let mut current_events = Vec::new();
+    let mut current_bytes = conversation_overhead;
+    for record in batch.request.events {
+        let record_bytes = serde_json::to_vec(&record)
+            .map_err(|error| format!("serialize pending trajectory event: {error}"))?
+            .len()
+            + 2;
+        let would_exceed = !current_events.is_empty()
+            && (current_events.len() >= MAX_CLOUD_APPEND_EVENTS
+                || current_bytes.saturating_add(record_bytes) > MAX_CLOUD_APPEND_JSON_BYTES);
+        if would_exceed {
+            chunks.push((
+                AppendRequest {
+                    conversation: batch.request.conversation.clone(),
+                    events: std::mem::take(&mut current_events),
+                },
+                None,
+                current_bytes,
+            ));
+            current_bytes = conversation_overhead;
+        }
+        current_bytes = current_bytes.saturating_add(record_bytes);
+        current_events.push(record);
+    }
+    if !current_events.is_empty() {
+        chunks.push((
+            AppendRequest {
+                conversation: batch.request.conversation,
+                events: current_events,
+            },
+            Some(batch.batch_id),
+            current_bytes,
+        ));
+    }
+    Ok(chunks)
+}
+
+fn plan_pending_flush(batches: Vec<outbox::PendingBatch>) -> Result<PendingFlushPlan, String> {
+    let mut empty_batch_ids = Vec::new();
     let mut deliveries = Vec::new();
     let mut current: Option<PendingDelivery> = None;
 
     for batch in batches {
         if batch.request.events.is_empty() {
-            return Err(format!(
-                "trajectory outbox batch {} contains no events",
-                batch.batch_id
-            ));
+            empty_batch_ids.push(batch.batch_id);
+            continue;
         }
-        if batch.request.events.len() > MAX_CLOUD_APPEND_EVENTS {
-            return Err(format!(
-                "trajectory outbox batch {} contains {} events; maximum is {MAX_CLOUD_APPEND_EVENTS}",
-                batch.batch_id,
-                batch.request.events.len()
-            ));
-        }
-        let batch_bytes = serde_json::to_vec(&batch.request)
-            .map_err(|error| format!("serialize pending trajectory batch: {error}"))?
-            .len();
-        let should_flush = current.as_ref().is_some_and(|delivery| {
-            delivery.request.conversation != batch.request.conversation
-                || delivery.request.events.len() + batch.request.events.len()
-                    > MAX_CLOUD_APPEND_EVENTS
-                || delivery.approximate_json_bytes.saturating_add(batch_bytes)
-                    > MAX_CLOUD_APPEND_JSON_BYTES
-        });
-        if should_flush {
-            deliveries.push(current.take().expect("checked current delivery"));
-        }
-
-        match &mut current {
-            Some(delivery) => {
-                delivery.request.events.extend(batch.request.events);
-                delivery.batch_ids.push(batch.batch_id);
-                delivery.approximate_json_bytes =
-                    delivery.approximate_json_bytes.saturating_add(batch_bytes);
+        for (request, maybe_batch_id, batch_bytes) in split_batch_if_oversized(batch)? {
+            let should_flush = current.as_ref().is_some_and(|delivery| {
+                delivery.request.conversation != request.conversation
+                    || delivery.request.events.len() + request.events.len()
+                        > MAX_CLOUD_APPEND_EVENTS
+                    || delivery.approximate_json_bytes.saturating_add(batch_bytes)
+                        > MAX_CLOUD_APPEND_JSON_BYTES
+            });
+            if should_flush {
+                deliveries.push(current.take().expect("checked current delivery"));
             }
-            None => {
-                current = Some(PendingDelivery {
-                    request: batch.request,
-                    batch_ids: vec![batch.batch_id],
-                    approximate_json_bytes: batch_bytes,
-                });
+
+            match &mut current {
+                Some(delivery) => {
+                    delivery.request.events.extend(request.events);
+                    if let Some(batch_id) = maybe_batch_id {
+                        delivery.batch_ids.push(batch_id);
+                    }
+                    delivery.approximate_json_bytes =
+                        delivery.approximate_json_bytes.saturating_add(batch_bytes);
+                }
+                None => {
+                    current = Some(PendingDelivery {
+                        request,
+                        batch_ids: maybe_batch_id.into_iter().collect(),
+                        approximate_json_bytes: batch_bytes,
+                    });
+                }
             }
         }
     }
@@ -424,7 +491,17 @@ fn coalesce_pending_batches(
     if let Some(delivery) = current {
         deliveries.push(delivery);
     }
-    Ok(deliveries)
+    Ok(PendingFlushPlan {
+        empty_batch_ids,
+        deliveries,
+    })
+}
+
+#[cfg(test)]
+fn coalesce_pending_batches(
+    batches: Vec<outbox::PendingBatch>,
+) -> Result<Vec<PendingDelivery>, String> {
+    Ok(plan_pending_flush(batches)?.deliveries)
 }
 
 static LAST_EVENT_TIMESTAMP_MS: AtomicI64 = AtomicI64::new(0);
@@ -478,8 +555,8 @@ mod auth_refresh_e2e;
 mod tests {
     use super::{
         build_git_dirty, build_git_sha, coalesce_pending_batches, event_kind,
-        normalize_snapshot_value, should_emit_cloud_sync_warning, AppendRequest, Conversation,
-        EventRecord,
+        normalize_snapshot_value, plan_pending_flush, should_emit_cloud_sync_warning,
+        AppendRequest, Conversation, EventRecord,
     };
     use crate::trajectory::outbox::PendingBatch;
     use serde_json::json;
@@ -623,5 +700,26 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(byte_bounded.len(), 2);
+    }
+
+    #[test]
+    fn oversized_legacy_batch_splits_across_deliveries_and_acks_only_last() {
+        let plan = plan_pending_flush(vec![
+            pending_batch(1, 0, 1),
+            pending_batch(2, 2_500, 8),
+        ])
+        .unwrap();
+
+        assert_eq!(plan.empty_batch_ids, vec!["batch-1"]);
+        assert_eq!(
+            plan.deliveries
+                .iter()
+                .map(|delivery| delivery.request.events.len())
+                .collect::<Vec<_>>(),
+            vec![1_000, 1_000, 500]
+        );
+        assert!(plan.deliveries[0].batch_ids.is_empty());
+        assert!(plan.deliveries[1].batch_ids.is_empty());
+        assert_eq!(plan.deliveries[2].batch_ids, vec!["batch-2"]);
     }
 }

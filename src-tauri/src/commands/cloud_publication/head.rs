@@ -91,15 +91,23 @@ pub(super) async fn publish_snapshot_head(
         .get("history_checkpoint")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    crate::trajectory::wait_for_acknowledged_prefix(
+    if let Err(error) = crate::trajectory::wait_for_acknowledged_prefix(
         crate::trajectory::outbox_path(&app).map_err(PublicationFailure::Retry)?,
         owner_scope.clone(),
         id.clone(),
         checkpoint_seq,
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(3),
     )
     .await
-    .map_err(PublicationFailure::Retry)?;
+    {
+        tracing::warn!(
+            event = "conversation_cloud_trajectory_barrier_bypassed",
+            conversation_id = %id,
+            checkpoint_seq,
+            %error,
+            "publishing authoritative snapshot head while trajectory outbox continues draining"
+        );
+    }
     if let Some(object) = snapshot.as_object_mut() {
         object.remove("history_checkpoint");
         object.remove("sync_pending");

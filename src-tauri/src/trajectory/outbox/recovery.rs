@@ -189,13 +189,20 @@ pub(super) fn recover_sync(
     for row in rows {
         let (local_seq, bytes) = row.map_err(sql_error)?;
         let request: AppendRequest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut applied_any = false;
         for record in request.events {
+            if record.event_kind.starts_with("trace.") {
+                continue;
+            }
             let event: AgentEvent = serde_json::from_value(record.payload["event"].clone())
                 .map_err(|e| format!("decode journal event: {e}"))?;
             apply(&mut snapshot, &event);
+            applied_any = true;
         }
         checkpoint_seq = checkpoint_seq.max(local_seq);
-        replayed = true;
+        if applied_any {
+            replayed = true;
+        }
     }
     drop(query);
 

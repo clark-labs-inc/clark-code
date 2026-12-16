@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agent_core::AgentEvent;
+use agent_core::{AgentEvent, ContentBlock, ToolCallPatch, ToolStatus};
 use futures::{Stream, StreamExt};
 use tokio::time::{timeout_at, Instant};
 
@@ -36,7 +36,65 @@ where
         }
     }
 
-    Some(events)
+    Some(coalesce_batch(events))
+}
+
+fn is_append_content_patch(patch: &ToolCallPatch) -> bool {
+    patch.title.is_none()
+        && patch.kind.is_none()
+        && patch.raw_input.is_none()
+        && patch.locations.is_none()
+        && patch.progress.is_none()
+        && patch.replace_content.is_none()
+        && patch.replace_input.is_none()
+        && patch.append_input.is_empty()
+        && matches!(patch.status, None | Some(ToolStatus::InProgress))
+        && !patch.append_content.is_empty()
+}
+
+fn append_content_blocks(target: &mut Vec<ContentBlock>, incoming: &[ContentBlock]) {
+    for block in incoming {
+        match (target.last_mut(), block) {
+            (
+                Some(ContentBlock::Text { text: existing }),
+                ContentBlock::Text { text: addition },
+            ) => {
+                existing.push_str(addition);
+            }
+            _ => target.push(block.clone()),
+        }
+    }
+}
+
+fn coalesce_batch(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
+    let mut out: Vec<AgentEvent> = Vec::with_capacity(events.len());
+    for event in events {
+        match (out.last_mut(), &event) {
+            (
+                Some(AgentEvent::ToolCallUpdate {
+                    run: prev_run,
+                    id: prev_id,
+                    patch: prev_patch,
+                }),
+                AgentEvent::ToolCallUpdate {
+                    run: next_run,
+                    id: next_id,
+                    patch: next_patch,
+                },
+            ) if prev_run == next_run
+                && prev_id == next_id
+                && is_append_content_patch(prev_patch)
+                && is_append_content_patch(next_patch) =>
+            {
+                if prev_patch.status.is_none() {
+                    prev_patch.status = next_patch.status;
+                }
+                append_content_blocks(&mut prev_patch.append_content, &next_patch.append_content);
+            }
+            _ => out.push(event),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -78,5 +136,50 @@ mod tests {
         let second = next_event_batch(&mut input).await.unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesces_consecutive_tool_call_text_deltas_per_tool() {
+        use agent_core::ToolCallId;
+
+        let make_update = |id: &str, text: &str, status: Option<ToolStatus>| {
+            AgentEvent::ToolCallUpdate {
+                run: RunId::new("run-1"),
+                id: ToolCallId::new(id),
+                patch: ToolCallPatch {
+                    status,
+                    append_content: vec![ContentBlock::text(text)],
+                    ..Default::default()
+                },
+            }
+        };
+        let events = vec![
+            make_update("call-a", "line 1\r\n", Some(ToolStatus::InProgress)),
+            make_update("call-a", "line 2\r\n", Some(ToolStatus::InProgress)),
+            make_update("call-a", "\r\n", None),
+            make_update("call-b", "other\n", Some(ToolStatus::InProgress)),
+            AgentEvent::ToolCallUpdate {
+                run: RunId::new("run-1"),
+                id: ToolCallId::new("call-a"),
+                patch: ToolCallPatch {
+                    status: Some(ToolStatus::Completed),
+                    replace_content: Some(vec![ContentBlock::text("done")]),
+                    ..Default::default()
+                },
+            },
+        ];
+        let mut input = stream::iter(events);
+        let batch = next_event_batch(&mut input).await.unwrap();
+        assert_eq!(batch.len(), 3);
+        match &batch[0] {
+            AgentEvent::ToolCallUpdate { id, patch, .. } => {
+                assert_eq!(id, &ToolCallId::new("call-a"));
+                assert_eq!(patch.status, Some(ToolStatus::InProgress));
+                assert_eq!(patch.append_content, vec![ContentBlock::text("line 1\r\nline 2\r\n\r\n")]);
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        assert!(matches!(&batch[1], AgentEvent::ToolCallUpdate { id, .. } if id == &ToolCallId::new("call-b")));
+        assert!(matches!(&batch[2], AgentEvent::ToolCallUpdate { id, patch, .. } if id == &ToolCallId::new("call-a") && patch.status == Some(ToolStatus::Completed)));
     }
 }

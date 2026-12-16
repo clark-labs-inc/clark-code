@@ -196,9 +196,11 @@ pub async fn desktop_conv_get(
     if let (Some(detail), Some(cursor)) = (cloud_detail.as_mut(), cloud_timeline_offset) {
         detail["sealedThrough"] = cursor.into();
     }
+    let outbox_path = crate::trajectory::outbox_path(&app)?;
+    let owner_scope = access.owner_scope.clone();
     let recovered = crate::trajectory::recover_snapshot(
-        crate::trajectory::outbox_path(&app)?,
-        access.owner_scope.clone(),
+        outbox_path.clone(),
+        owner_scope.clone(),
         id.clone(),
         cloud_snapshot,
     )
@@ -218,6 +220,16 @@ pub async fn desktop_conv_get(
     }
     match (cloud_detail, recovered) {
         (Some(mut detail), Some(recovered)) => {
+            if recovered.pending {
+                trigger_recovery_outbox_flush(
+                    &app,
+                    state.inner(),
+                    outbox_path,
+                    owner_scope,
+                    &id,
+                    &detail,
+                );
+            }
             let snapshot_recovery_required = recovered.needs_snapshot_publication;
             let mut snapshot =
                 serde_json::to_value(recovered.snapshot).map_err(|e| e.to_string())?;
@@ -243,6 +255,16 @@ pub async fn desktop_conv_get(
             let mut detail = recovered.metadata.ok_or_else(|| {
                 format!("desktop conversation {id} recovery is missing cached metadata")
             })?;
+            if recovered.pending {
+                trigger_recovery_outbox_flush(
+                    &app,
+                    state.inner(),
+                    outbox_path,
+                    owner_scope,
+                    &id,
+                    &detail,
+                );
+            }
             let mut snapshot =
                 serde_json::to_value(recovered.snapshot).map_err(|e| e.to_string())?;
             if recovered.pending {
@@ -258,6 +280,46 @@ pub async fn desktop_conv_get(
         (None, None) => Err(format!(
             "desktop conversation {id} is unavailable locally and in product cloud"
         )),
+    }
+}
+
+fn trigger_recovery_outbox_flush(
+    app: &AppHandle,
+    state: &AppState,
+    outbox_path: std::path::PathBuf,
+    owner_scope: String,
+    id: &str,
+    detail: &Value,
+) {
+    let string_field = |key: &str| {
+        detail
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let config = CloudTrajectoryConfig {
+        title: string_field("title").unwrap_or_default(),
+        provider: string_field("provider").unwrap_or_else(|| "local".to_string()),
+        project: string_field("project"),
+        repository_fingerprint: string_field("repositoryFingerprint"),
+        remote_host: string_field("remoteHost"),
+        mode: string_field("mode"),
+        metadata: detail
+            .get("specialistContext")
+            .cloned()
+            .filter(|value| !value.is_null())
+            .map(|specialist| serde_json::json!({ "specialistContext": specialist }))
+            .unwrap_or(Value::Null),
+    };
+    if let Ok(trajectory) = CloudTrajectoryClient::new(
+        id.to_string(),
+        config,
+        owner_scope,
+        state.clone(),
+        app.clone(),
+        outbox_path,
+    ) {
+        trajectory.flush_pending_in_background();
     }
 }
 

@@ -372,6 +372,61 @@ fn same_artifact_identity(left: &Artifact, right: &Artifact) -> bool {
     matches!((left_uri, right_uri), (Some(left_uri), Some(right_uri)) if left_uri == right_uri)
 }
 
+pub(crate) const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const TRUNCATED_OUTPUT_PREFIX: &str = "[earlier output truncated]\n";
+
+fn append_tool_content(
+    target: &mut Vec<ContentBlock>,
+    incoming: &[ContentBlock],
+    cap_live_bytes: Option<usize>,
+) {
+    for block in incoming {
+        match (target.last_mut(), block) {
+            (
+                Some(ContentBlock::Text { text: existing }),
+                ContentBlock::Text { text: addition },
+            ) => {
+                existing.push_str(addition);
+            }
+            _ => target.push(block.clone()),
+        }
+    }
+    let Some(max_bytes) = cap_live_bytes else {
+        return;
+    };
+    let total_text_bytes: usize = target
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum();
+    if total_text_bytes <= max_bytes {
+        return;
+    }
+    let mut combined_text = String::with_capacity(total_text_bytes);
+    let mut non_text = Vec::new();
+    for block in target.drain(..) {
+        match block {
+            ContentBlock::Text { text } => combined_text.push_str(&text),
+            other => non_text.push(other),
+        }
+    }
+    let keep_from = combined_text.len().saturating_sub(max_bytes);
+    let mut tail_start = keep_from;
+    while tail_start < combined_text.len() && !combined_text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let bounded =
+        if let Some(rest) = combined_text[tail_start..].strip_prefix(TRUNCATED_OUTPUT_PREFIX) {
+            format!("{TRUNCATED_OUTPUT_PREFIX}{rest}")
+        } else {
+            format!("{TRUNCATED_OUTPUT_PREFIX}{}", &combined_text[tail_start..])
+        };
+    *target = non_text;
+    target.push(ContentBlock::Text { text: bounded });
+}
+
 /// Apply a single event to a snapshot. Pure and idempotent w.r.t. identity
 /// (re-applying a `ToolCallUpdate` yields the same state).
 pub fn apply(snapshot: &mut Snapshot, event: &AgentEvent) {
@@ -528,7 +583,13 @@ pub fn apply(snapshot: &mut Snapshot, event: &AgentEvent) {
                 if let Some(content) = &patch.replace_content {
                     tc.content = content.clone();
                 }
-                tc.content.extend(patch.append_content.iter().cloned());
+                let cap_live_bytes = (patch.replace_content.is_none()
+                    && !matches!(
+                        tc.status,
+                        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+                    ))
+                .then_some(MAX_LIVE_TOOL_OUTPUT_BYTES);
+                append_tool_content(&mut tc.content, &patch.append_content, cap_live_bytes);
                 if let Some(input) = &patch.replace_input {
                     tc.streamed_input = input.clone();
                 }

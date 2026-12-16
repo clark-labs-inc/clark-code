@@ -9,9 +9,15 @@ describe("cloud publication ordering", () => {
     })) };
     expect(bounds.deferLive("chat", snapshot)).toBe(false);
     snapshot.timeline[0] = { item: "message", role: "user", run: "user", blocks: [{ type: "text", text: "x".repeat(1024 * 1024 + 1) }] };
-    expect(bounds.deferLive("chat", snapshot)).toBe(true);
+    // Heads between 1 MiB and 8 MiB throttle instead of dropping all live updates.
+    expect(bounds.deferLive("chat", snapshot, 10_000)).toBe(false);
+    expect(bounds.deferLive("chat", snapshot, 11_000)).toBe(true);
+    expect(bounds.deferLive("chat", snapshot, 15_000)).toBe(false);
+    // Above 8 MiB defers to the bounded idle backstop until sealed.
+    snapshot.timeline[0] = { item: "message", role: "user", run: "user", blocks: [{ type: "text", text: "x".repeat(8 * 1024 * 1024 + 1) }] };
+    expect(bounds.deferLive("chat", snapshot, 25_000)).toBe(true);
     bounds.record("chat", 1);
-    expect(bounds.deferLive("chat", snapshot)).toBe(false);
+    expect(bounds.deferLive("chat", snapshot, 26_000)).toBe(false);
   });
   it("advances the snapshot rev when consecutive publications share a clock tick", () => {
     const bounds = new CloudLiveCheckpointBounds();

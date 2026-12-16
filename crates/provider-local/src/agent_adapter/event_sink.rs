@@ -162,15 +162,17 @@ impl ca::EventSink for DesktopEventSink {
         };
         let event = super::redaction::event(event);
         self.completed_transcript.observe(&event);
-        if let Ok(payload) = serde_json::to_value(&event) {
-            let _ = self
-                .events
-                .send(desktop::AgentEvent::Trace {
-                    run: Some(self.run.clone()),
-                    source: "agent_loop".to_string(),
-                    payload,
-                })
-                .await;
+        if !matches!(&event, ca::AgentEvent::ToolExecutionUpdate { .. }) {
+            if let Ok(payload) = serde_json::to_value(&event) {
+                let _ = self
+                    .events
+                    .send(desktop::AgentEvent::Trace {
+                        run: Some(self.run.clone()),
+                        source: "agent_loop".to_string(),
+                        payload,
+                    })
+                    .await;
+            }
         }
         match event {
             ca::AgentEvent::MessageStart {
