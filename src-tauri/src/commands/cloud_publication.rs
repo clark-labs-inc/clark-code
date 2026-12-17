@@ -18,24 +18,88 @@ use pages::prepare_paged_snapshot;
 
 const TRANSCRIPT_BATCH_TARGET_BYTES: usize = 24 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CloudPublicationOutcome {
+    Published {
+        rev: i64,
+        sealed_through: usize,
+        large: bool,
+    },
+    Superseded,
+    Retry {
+        message: String,
+        retry_after_ms: u64,
+    },
+    Conflict(String),
+    Deleted(String),
+    Rejected(String),
+}
+
+impl CloudPublicationOutcome {
+    fn from_failure(failure: PublicationFailure, retry_attempt: u32) -> Self {
+        match failure {
+            PublicationFailure::Retry(message) => Self::Retry {
+                message,
+                retry_after_ms: (1_000u64 << retry_attempt.min(5)).min(30_000),
+            },
+            PublicationFailure::Conflict(message) => Self::Conflict(message),
+            PublicationFailure::Deleted(message) => Self::Deleted(message),
+            PublicationFailure::Rejected(message) => Self::Rejected(message),
+        }
+    }
+
+    fn into_json(self) -> Value {
+        match self {
+            Self::Published {
+                rev,
+                sealed_through,
+                large,
+            } => serde_json::json!({
+                "outcome": "published",
+                "rev": rev,
+                "sealedThrough": sealed_through,
+                "large": large,
+            }),
+            Self::Superseded => serde_json::json!({ "outcome": "superseded" }),
+            Self::Retry {
+                message,
+                retry_after_ms,
+            } => serde_json::json!({
+                "outcome": "retry",
+                "message": message,
+                "retryAfterMs": retry_after_ms,
+            }),
+            Self::Conflict(message) => {
+                serde_json::json!({ "outcome": "conflict", "message": message })
+            }
+            Self::Deleted(message) => {
+                serde_json::json!({ "outcome": "deleted", "message": message })
+            }
+            Self::Rejected(message) => {
+                serde_json::json!({ "outcome": "rejected", "message": message })
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationPublication {
-    id: String,
-    title: String,
-    provider: String,
-    project: Option<String>,
-    repository_fingerprint: Option<String>,
-    remote_host: Option<String>,
-    mode: Option<String>,
-    title_locked: bool,
-    specialist_context: Option<Value>,
-    rev: i64,
-    base_rev: i64,
-    status: Option<String>,
-    mutation_id: String,
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) provider: String,
+    pub(crate) project: Option<String>,
+    pub(crate) repository_fingerprint: Option<String>,
+    pub(crate) remote_host: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) title_locked: bool,
+    pub(crate) specialist_context: Option<Value>,
+    pub(crate) rev: i64,
+    pub(crate) base_rev: i64,
+    pub(crate) status: Option<String>,
+    pub(crate) mutation_id: String,
     #[serde(default)]
-    retry_attempt: u32,
+    pub(crate) retry_attempt: u32,
 }
 
 /// Publish pages and a bounded head after `desktop_conv_commit_pending` has
@@ -47,11 +111,21 @@ pub async fn desktop_conv_publish(
     publication: ConversationPublication,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    Ok(publish_staged_conversation(&app, state.inner(), publication)
+        .await?
+        .into_json())
+}
+
+pub(crate) async fn publish_staged_conversation(
+    app: &AppHandle,
+    state: &AppState,
+    publication: ConversationPublication,
+) -> Result<CloudPublicationOutcome, String> {
     let retry_attempt = publication.retry_attempt;
-    let access = match current_account_access(state.inner()).await {
+    let access = match current_account_access(state).await {
         Ok(access) => access,
         Err(error) => {
-            return Ok(publication_failure_value(
+            return Ok(CloudPublicationOutcome::from_failure(
                 PublicationFailure::Retry(error),
                 retry_attempt,
             ))
@@ -67,7 +141,7 @@ pub async fn desktop_conv_publish(
         .unwrap_or(0);
     let history_cursors = state.history_cursors.clone();
     let staged = crate::trajectory::publication_snapshot(
-        crate::trajectory::outbox_path(&app)?,
+        crate::trajectory::outbox_path(app)?,
         cursor_key.0.clone(),
         publication.id.clone(),
         publication.mutation_id.clone(),
@@ -83,32 +157,33 @@ pub async fn desktop_conv_publish(
                 .entry(cursor_key)
                 .and_modify(|cursor| *cursor = (*cursor).max(snapshot.timeline_offset))
                 .or_insert(snapshot.timeline_offset);
-            return Ok(serde_json::json!({
-                "outcome": "published",
-                "rev": stored_rev,
-                "sealedThrough": snapshot.timeline_offset,
-                "large": serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?.len()
+            return Ok(CloudPublicationOutcome::Published {
+                rev: stored_rev,
+                sealed_through: snapshot.timeline_offset,
+                large: serde_json::to_vec(&snapshot)
+                    .map_err(|error| error.to_string())?
+                    .len()
                     > 8 * 1024 * 1024,
-            }));
+            });
         }
         crate::trajectory::PublicationSnapshot::Superseded => {
-            return Ok(serde_json::json!({ "outcome": "superseded" }));
+            return Ok(CloudPublicationOutcome::Superseded);
         }
     };
     let (head, pages) = match prepare_paged_snapshot(full, already_sealed_through) {
         Ok(prepared) => prepared,
         Err(error) => {
             let quarantine = async {
-                let access = super::cloud_authority::current_account_access(state.inner()).await?;
+                let access = super::cloud_authority::current_account_access(state).await?;
                 crate::trajectory::quarantine_snapshot_branch(
-                    crate::trajectory::outbox_path(&app)?,
+                    crate::trajectory::outbox_path(app)?,
                     access.owner_scope,
                     publication.id.clone(),
                 )
                 .await
             }
             .await;
-            return Ok(publication_failure_value(
+            return Ok(CloudPublicationOutcome::from_failure(
                 match quarantine {
                     Ok(()) => PublicationFailure::Conflict(error),
                     Err(error) => PublicationFailure::Retry(error),
@@ -137,15 +212,13 @@ pub async fn desktop_conv_publish(
             && (batch.len() == 4
                 || batch_bytes.saturating_add(page_bytes) > TRANSCRIPT_BATCH_TARGET_BYTES)
         {
-            if let Err(failure) = append_pages(
-                &app,
-                &publication,
-                std::mem::take(&mut batch),
-                state.clone(),
-            )
-            .await
+            if let Err(failure) =
+                append_pages(app, &publication, std::mem::take(&mut batch), state).await
             {
-                return Ok(publication_failure_value(failure, retry_attempt));
+                return Ok(CloudPublicationOutcome::from_failure(
+                    failure,
+                    retry_attempt,
+                ));
             }
             batch_bytes = 0;
         }
@@ -153,13 +226,16 @@ pub async fn desktop_conv_publish(
         batch.push(page);
     }
     if !batch.is_empty() {
-        if let Err(failure) = append_pages(&app, &publication, batch, state.clone()).await {
-            return Ok(publication_failure_value(failure, retry_attempt));
+        if let Err(failure) = append_pages(app, &publication, batch, state).await {
+            return Ok(CloudPublicationOutcome::from_failure(
+                failure,
+                retry_attempt,
+            ));
         }
     }
 
     let summary = publish_snapshot_head(
-        app,
+        app.clone(),
         publication.id,
         publication.title,
         publication.provider,
@@ -177,16 +253,19 @@ pub async fn desktop_conv_publish(
         state,
     )
     .await;
-    let mut summary = match summary {
+    let summary = match summary {
         Ok(summary) => summary,
-        Err(failure) => return Ok(publication_failure_value(failure, retry_attempt)),
+        Err(failure) => {
+            return Ok(CloudPublicationOutcome::from_failure(
+                failure,
+                retry_attempt,
+            ))
+        }
     };
-    let result = summary
-        .as_object_mut()
-        .ok_or("product cloud publication summary is not an object")?;
-    result.insert("sealedThrough".into(), sealed_through.into());
-    result.insert("large".into(), large.into());
-    result.insert("outcome".into(), "published".into());
+    let stored_rev = summary
+        .get("rev")
+        .and_then(Value::as_i64)
+        .unwrap_or(publication.rev);
     history_cursors
         .lock()
         .await
@@ -195,33 +274,23 @@ pub async fn desktop_conv_publish(
             *cursor = (*cursor).max(sealed_through);
         })
         .or_insert(sealed_through);
-    Ok(summary)
+    Ok(CloudPublicationOutcome::Published {
+        rev: stored_rev,
+        sealed_through,
+        large,
+    })
 }
 
+#[cfg(test)]
 fn publication_failure_value(failure: PublicationFailure, retry_attempt: u32) -> Value {
-    match failure {
-        PublicationFailure::Retry(message) => serde_json::json!({
-            "outcome": "retry",
-            "message": message,
-            "retryAfterMs": (1_000u64 << retry_attempt.min(5)).min(30_000),
-        }),
-        PublicationFailure::Conflict(message) => {
-            serde_json::json!({ "outcome": "conflict", "message": message })
-        }
-        PublicationFailure::Deleted(message) => {
-            serde_json::json!({ "outcome": "deleted", "message": message })
-        }
-        PublicationFailure::Rejected(message) => {
-            serde_json::json!({ "outcome": "rejected", "message": message })
-        }
-    }
+    CloudPublicationOutcome::from_failure(failure, retry_attempt).into_json()
 }
 
 async fn append_pages(
     app: &AppHandle,
     publication: &ConversationPublication,
     pages: Vec<TranscriptPage>,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<(), PublicationFailure> {
     append_transcript_pages(
         app.clone(),

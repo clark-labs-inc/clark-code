@@ -13,14 +13,21 @@ use serde_json::{json, Value};
 
 use super::{AppendRequest, CloudTrajectoryConfig};
 
+#[cfg(test)]
 mod barrier;
 mod recovery;
 mod schema;
 mod storage;
+#[cfg(test)]
 pub(crate) use barrier::wait_for_acknowledged_prefix;
 pub(crate) use recovery::{interrupt_live_runs, interrupt_run};
 pub(crate) use storage::migrate_legacy_database;
 use storage::{open, owner_key, reclaim_free_pages, sql_error};
+
+#[cfg(test)]
+pub(super) fn open_for_test(path: &Path) -> rusqlite::Connection {
+    open(path).expect("open test outbox")
+}
 
 #[derive(Clone)]
 pub struct TrajectoryOutbox {
@@ -134,10 +141,14 @@ impl TrajectoryOutbox {
         blocking(move || this.initialize_sync(&config, &snapshot, base_rev)).await
     }
 
-    pub async fn enqueue(&self, request: &AppendRequest) -> Result<PendingBatch, String> {
+    pub async fn enqueue(
+        &self,
+        request: &AppendRequest,
+        replayable: bool,
+    ) -> Result<PendingBatch, String> {
         let this = self.clone();
         let request = request.clone();
-        blocking(move || this.enqueue_sync(request)).await
+        blocking(move || this.enqueue_sync(request, replayable)).await
     }
 
     pub async fn pending(&self) -> Result<Vec<PendingBatch>, String> {
@@ -209,7 +220,7 @@ impl TrajectoryOutbox {
         Ok(())
     }
 
-    fn enqueue_sync(&self, request: AppendRequest) -> Result<PendingBatch, String> {
+    fn enqueue_sync(&self, request: AppendRequest, replayable: bool) -> Result<PendingBatch, String> {
         let mut conn = open(&self.path)?;
         let tx = conn.transaction().map_err(sql_error)?;
         let batch_id = uuid::Uuid::new_v4().to_string();
@@ -222,9 +233,17 @@ impl TrajectoryOutbox {
         let request_json = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         tx.execute(
             r#"INSERT INTO trajectory_outbox
-               (batch_id, owner_key, conversation_id, max_recorded_at_ms, request_json, created_at_ms)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
-            params![batch_id, self.owner_key, self.conversation_id, max_recorded, request_json, now_ms()],
+               (batch_id, owner_key, conversation_id, max_recorded_at_ms, request_json, created_at_ms, replayable)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+            params![
+                batch_id,
+                self.owner_key,
+                self.conversation_id,
+                max_recorded,
+                request_json,
+                now_ms(),
+                replayable
+            ],
         )
         .map_err(sql_error)?;
         let local_seq = tx.last_insert_rowid();

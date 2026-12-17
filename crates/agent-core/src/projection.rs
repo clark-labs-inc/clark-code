@@ -373,13 +373,10 @@ fn same_artifact_identity(left: &Artifact, right: &Artifact) -> bool {
 }
 
 pub(crate) const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_COMPLETED_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
 const TRUNCATED_OUTPUT_PREFIX: &str = "[earlier output truncated]\n";
 
-fn append_tool_content(
-    target: &mut Vec<ContentBlock>,
-    incoming: &[ContentBlock],
-    cap_live_bytes: Option<usize>,
-) {
+fn merge_adjacent_text_blocks(target: &mut Vec<ContentBlock>, incoming: &[ContentBlock]) {
     for block in incoming {
         match (target.last_mut(), block) {
             (
@@ -391,6 +388,14 @@ fn append_tool_content(
             _ => target.push(block.clone()),
         }
     }
+}
+
+fn append_tool_content(
+    target: &mut Vec<ContentBlock>,
+    incoming: &[ContentBlock],
+    cap_live_bytes: Option<usize>,
+) {
+    merge_adjacent_text_blocks(target, incoming);
     let Some(max_bytes) = cap_live_bytes else {
         return;
     };
@@ -423,6 +428,55 @@ fn append_tool_content(
         } else {
             format!("{TRUNCATED_OUTPUT_PREFIX}{}", &combined_text[tail_start..])
         };
+    *target = non_text;
+    target.push(ContentBlock::Text { text: bounded });
+}
+
+fn bound_completed_tool_content(target: &mut Vec<ContentBlock>, max_bytes: usize) {
+    let incoming = std::mem::take(target);
+    merge_adjacent_text_blocks(target, &incoming);
+    let total_text_bytes: usize = target
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum();
+    if total_text_bytes <= max_bytes {
+        return;
+    }
+    let mut combined_text = String::with_capacity(total_text_bytes);
+    let mut non_text = Vec::new();
+    for block in target.drain(..) {
+        match block {
+            ContentBlock::Text { text } => combined_text.push_str(&text),
+            other => non_text.push(other),
+        }
+    }
+    let half = max_bytes / 2;
+    let mut head_end = half.min(combined_text.len());
+    while head_end > 0 && !combined_text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = combined_text
+        .len()
+        .saturating_sub(max_bytes.saturating_sub(half));
+    while tail_start < combined_text.len() && !combined_text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        *target = non_text;
+        target.push(ContentBlock::Text {
+            text: combined_text,
+        });
+        return;
+    }
+    let omitted = tail_start - head_end;
+    let bounded = format!(
+        "{}\n\n[... {omitted} bytes omitted from conversation snapshot ...]\n\n{}",
+        &combined_text[..head_end],
+        &combined_text[tail_start..],
+    );
     *target = non_text;
     target.push(ContentBlock::Text { text: bounded });
 }
@@ -551,6 +605,13 @@ pub fn apply(snapshot: &mut Snapshot, event: &AgentEvent) {
                 MessagePhase::Commentary,
             );
             let already = snapshot.tool_calls.contains_key(&call.id);
+            let mut call = call.clone();
+            if matches!(
+                call.status,
+                ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+            ) {
+                bound_completed_tool_content(&mut call.content, MAX_COMPLETED_TOOL_OUTPUT_BYTES);
+            }
             snapshot.tool_calls.insert(call.id.clone(), call.clone());
             if !already {
                 snapshot.timeline.push(TimelineItem::ToolCall {
@@ -583,13 +644,16 @@ pub fn apply(snapshot: &mut Snapshot, event: &AgentEvent) {
                 if let Some(content) = &patch.replace_content {
                     tc.content = content.clone();
                 }
-                let cap_live_bytes = (patch.replace_content.is_none()
-                    && !matches!(
-                        tc.status,
-                        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
-                    ))
-                .then_some(MAX_LIVE_TOOL_OUTPUT_BYTES);
+                let settled = matches!(
+                    tc.status,
+                    ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+                );
+                let cap_live_bytes = (patch.replace_content.is_none() && !settled)
+                    .then_some(MAX_LIVE_TOOL_OUTPUT_BYTES);
                 append_tool_content(&mut tc.content, &patch.append_content, cap_live_bytes);
+                if patch.replace_content.is_some() || settled {
+                    bound_completed_tool_content(&mut tc.content, MAX_COMPLETED_TOOL_OUTPUT_BYTES);
+                }
                 if let Some(input) = &patch.replace_input {
                     tc.streamed_input = input.clone();
                 }

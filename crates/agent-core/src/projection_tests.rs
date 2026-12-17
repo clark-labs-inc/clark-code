@@ -1315,5 +1315,57 @@ fn live_tool_output_merges_and_caps_streaming_text_chunks() {
     );
 }
 
+#[test]
+fn completed_tool_output_bounds_oversized_text_with_head_and_tail_while_preserving_non_text() {
+    let id = ToolCallId::new("call-huge");
+    let head_marker = "HEAD_MARKER:";
+    let tail_marker = ":TAIL_MARKER";
+    let huge = format!(
+        "{head_marker}{}{tail_marker}",
+        "A".repeat(crate::projection::MAX_COMPLETED_TOOL_OUTPUT_BYTES * 3)
+    );
+    let resource = ContentBlock::ResourceLink {
+        uri: "file:///workspace/diff.patch".into(),
+        name: Some("diff.patch".into()),
+    };
+    let snapshot = reduce_all(&[
+        AgentEvent::ToolCall {
+            run: run(),
+            call: ToolCall {
+                id: id.clone(),
+                tool_name: Some("web_fetch".into()),
+                title: "Fetch large API payload".into(),
+                kind: ToolKind::Fetch,
+                status: ToolStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                streamed_input: String::new(),
+                progress: None,
+            },
+        },
+        AgentEvent::ToolCallUpdate {
+            run: run(),
+            id: id.clone(),
+            patch: ToolCallPatch {
+                status: Some(ToolStatus::Completed),
+                replace_content: Some(vec![resource.clone(), ContentBlock::text(huge)]),
+                ..Default::default()
+            },
+        },
+    ]);
+
+    let content = &snapshot.tool_calls[&id].content;
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0], resource);
+    let ContentBlock::Text { text } = &content[1] else {
+        panic!("expected bounded text block");
+    };
+    assert!(text.starts_with(head_marker));
+    assert!(text.ends_with(tail_marker));
+    assert!(text.contains("bytes omitted from conversation snapshot"));
+    assert!(text.len() <= crate::projection::MAX_COMPLETED_TOOL_OUTPUT_BYTES + 128);
+}
+
 #[path = "projection_tests/projection_extended.rs"]
 mod projection_extended;

@@ -311,6 +311,39 @@ pub struct ToolCallPatch {
     pub progress: Option<ToolCallProgress>,
 }
 
+impl ToolCallPatch {
+    /// Returns `true` when this patch only appends streaming tool output while
+    /// the call remains in progress (no status settlement, title, input, or
+    /// structural field change).
+    pub fn is_ephemeral_stream_delta(&self) -> bool {
+        self.title.is_none()
+            && self.kind.is_none()
+            && self.raw_input.is_none()
+            && self.locations.is_none()
+            && self.progress.is_none()
+            && self.replace_content.is_none()
+            && self.replace_input.is_none()
+            && self.append_input.is_empty()
+            && matches!(self.status, None | Some(ToolStatus::InProgress))
+            && !self.append_content.is_empty()
+    }
+
+    /// Returns `true` when this patch only appends streaming tool arguments
+    /// while the call remains in progress.
+    pub fn is_ephemeral_input_delta(&self) -> bool {
+        self.title.is_none()
+            && self.kind.is_none()
+            && self.raw_input.is_none()
+            && self.locations.is_none()
+            && self.progress.is_none()
+            && self.replace_content.is_none()
+            && self.replace_input.is_none()
+            && self.append_content.is_empty()
+            && matches!(self.status, None | Some(ToolStatus::InProgress))
+            && !self.append_input.is_empty()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChecklistStatus {
@@ -753,6 +786,21 @@ pub struct FanOut {
     pub agents: Vec<FanOutAgent>,
 }
 
+/// Persistence and crash-recovery tier for a normalized [`AgentEvent`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventDurability {
+    /// Mutates canonical conversation state; must be persisted in the local
+    /// WAL and replayed during crash recovery.
+    Durable,
+    /// High-frequency live progress (streaming tool stdout/input deltas,
+    /// live fan-out heartbeats) projected in memory for live viewers, never
+    /// written to the crash-recovery WAL or cloud trajectory table.
+    Ephemeral,
+    /// Diagnostic telemetry (`AgentEvent::Trace`). Uploaded asynchronously
+    /// for observability but never replayed during crash recovery.
+    Diagnostic,
+}
+
 /// The single normalized event every provider emits. Projection consumes these.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -882,6 +930,22 @@ pub enum AgentEvent {
     },
 }
 
+impl AgentEvent {
+    /// Classifies how a host persists and replays this event across crashes.
+    pub fn durability(&self) -> EventDurability {
+        match self {
+            Self::Trace { .. } => EventDurability::Diagnostic,
+            Self::ToolCallUpdate { patch, .. }
+                if patch.is_ephemeral_stream_delta() || patch.is_ephemeral_input_delta() =>
+            {
+                EventDurability::Ephemeral
+            }
+            Self::FanOut { .. } => EventDurability::Ephemeral,
+            _ => EventDurability::Durable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,5 +1047,74 @@ mod tests {
             upload("archive.bin", "application/octet-stream").kind(),
             AttachmentKind::Binary
         );
+    }
+
+    #[test]
+    fn event_durability_separates_ephemeral_diagnostic_and_durable_events() {
+        let run = RunId::new("run-1");
+        let id = ToolCallId::new("call-1");
+
+        let stdout_delta = AgentEvent::ToolCallUpdate {
+            run: run.clone(),
+            id: id.clone(),
+            patch: ToolCallPatch {
+                status: Some(ToolStatus::InProgress),
+                append_content: vec![ContentBlock::text("chunk\n")],
+                ..Default::default()
+            },
+        };
+        assert_eq!(stdout_delta.durability(), EventDurability::Ephemeral);
+
+        let input_delta = AgentEvent::ToolCallUpdate {
+            run: run.clone(),
+            id: id.clone(),
+            patch: ToolCallPatch {
+                append_input: "{\"path\":\"src/".into(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(input_delta.durability(), EventDurability::Ephemeral);
+
+        let fan_out = AgentEvent::FanOut {
+            run: run.clone(),
+            parent: id.clone(),
+            agent: FanOutAgent {
+                id: "child-1".into(),
+                label: "research".into(),
+                status: FanOutStatus::Running,
+                objective: None,
+                activity: None,
+                result: None,
+                attempt: None,
+                started_at_ms: None,
+                updated_at_ms: None,
+            },
+        };
+        assert_eq!(fan_out.durability(), EventDurability::Ephemeral);
+
+        let trace = AgentEvent::Trace {
+            run: Some(run.clone()),
+            source: "agent_loop".into(),
+            payload: serde_json::json!({"ok": true}),
+        };
+        assert_eq!(trace.durability(), EventDurability::Diagnostic);
+
+        let completed_tool = AgentEvent::ToolCallUpdate {
+            run: run.clone(),
+            id,
+            patch: ToolCallPatch {
+                status: Some(ToolStatus::Completed),
+                replace_content: Some(vec![ContentBlock::text("done")]),
+                ..Default::default()
+            },
+        };
+        assert_eq!(completed_tool.durability(), EventDurability::Durable);
+
+        let message_chunk = AgentEvent::MessageChunk {
+            run,
+            role: Role::Agent,
+            delta: ContentBlock::text("hello"),
+        };
+        assert_eq!(message_chunk.durability(), EventDurability::Durable);
     }
 }

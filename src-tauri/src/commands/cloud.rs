@@ -100,6 +100,10 @@ pub async fn desktop_conv_delete(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let access = current_account_access(state.inner()).await?;
+    let delete_guard = state
+        .cloud_sync
+        .begin_delete_and_wait(&access.owner_scope, &id)
+        .await;
     match super::cloud_conversations::product_cloud_request(
         "conversation.delete",
         serde_json::json!({ "id": id }),
@@ -126,6 +130,7 @@ pub async fn desktop_conv_delete(
         .lock()
         .await
         .remove(&(access.owner_scope, id));
+    delete_guard.finish_deleted();
     Ok(())
 }
 

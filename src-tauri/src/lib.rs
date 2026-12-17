@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
 
+mod cloud_sync;
 mod commands;
 mod desktop_identity;
 mod diagnostics;
@@ -410,6 +411,9 @@ pub fn run_with_product_and_context(
             commands::desktop_conv_transcript_pages,
             commands::desktop_conv_publish,
             commands::desktop_conv_commit_pending,
+            commands::desktop_conv_sync_enqueue,
+            commands::desktop_conv_sync_flush,
+            commands::desktop_conv_sync_reset,
             commands::desktop_conv_delete,
             commands::desktop_conv_set_archived,
             commands::workspace_artifact_read,

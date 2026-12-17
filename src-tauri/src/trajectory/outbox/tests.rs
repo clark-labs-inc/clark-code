@@ -161,7 +161,7 @@ async fn legacy_compaction_folds_acknowledged_events_before_reclaiming_disk() {
     let mut base = Snapshot::new();
     base.session = Some(SessionId::new("session-legacy"));
     outbox.initialize(&config(), &base, 0).await.unwrap();
-    let batch = outbox.enqueue(&request("run-legacy")).await.unwrap();
+    let batch = outbox.enqueue(&request("run-legacy"), true).await.unwrap();
     outbox
         .acknowledge_many(std::slice::from_ref(&batch.batch_id))
         .await
@@ -218,7 +218,7 @@ async fn crash_recovery_replays_uncheckpointed_batches_and_marks_run_interrupted
         blocker_reason: None,
     });
     outbox.initialize(&config(), &base, 0).await.unwrap();
-    outbox.enqueue(&request("run-1")).await.unwrap();
+    outbox.enqueue(&request("run-1"), true).await.unwrap();
     let incident = ProviderIncident {
         id: "incident-1".into(),
         status: ProviderIncidentStatus::Retrying,
@@ -249,13 +249,16 @@ async fn crash_recovery_replays_uncheckpointed_batches_and_marks_run_interrupted
         completed_at_ms: None,
     };
     outbox
-        .enqueue(&request_with_event(
-            "run-1",
-            AgentEvent::ProviderIncidentUpdated {
-                run: RunId::new("run-1"),
-                incident: incident.clone(),
-            },
-        ))
+        .enqueue(
+            &request_with_event(
+                "run-1",
+                AgentEvent::ProviderIncidentUpdated {
+                    run: RunId::new("run-1"),
+                    incident: incident.clone(),
+                },
+            ),
+            true,
+        )
         .await
         .unwrap();
 
@@ -337,8 +340,8 @@ async fn checkpoint_discards_only_acknowledged_covered_batches() {
         .initialize(&config(), &Snapshot::new(), 0)
         .await
         .unwrap();
-    let first = outbox.enqueue(&request("first")).await.unwrap();
-    let second = outbox.enqueue(&request("second")).await.unwrap();
+    let first = outbox.enqueue(&request("first"), true).await.unwrap();
+    let second = outbox.enqueue(&request("second"), true).await.unwrap();
     outbox
         .acknowledge_many(std::slice::from_ref(&first.batch_id))
         .await
@@ -393,9 +396,9 @@ async fn coalesced_cloud_delivery_acknowledges_every_durable_batch_together() {
         .initialize(&config(), &Snapshot::new(), 0)
         .await
         .unwrap();
-    let first = outbox.enqueue(&request("first")).await.unwrap();
-    let second = outbox.enqueue(&request("second")).await.unwrap();
-    let third = outbox.enqueue(&request("third")).await.unwrap();
+    let first = outbox.enqueue(&request("first"), true).await.unwrap();
+    let second = outbox.enqueue(&request("second"), true).await.unwrap();
+    let third = outbox.enqueue(&request("third"), true).await.unwrap();
 
     outbox
         .acknowledge_many(&[first.batch_id.clone(), second.batch_id.clone()])
@@ -783,8 +786,8 @@ async fn snapshot_publication_waits_for_its_exact_acknowledged_prefix() {
         .initialize(&config(), &Snapshot::new(), 0)
         .await
         .unwrap();
-    let first = outbox.enqueue(&request("first")).await.unwrap();
-    let second = outbox.enqueue(&request("second")).await.unwrap();
+    let first = outbox.enqueue(&request("first"), true).await.unwrap();
+    let second = outbox.enqueue(&request("second"), true).await.unwrap();
 
     let pending = wait_for_acknowledged_prefix(
         path.clone(),
@@ -829,7 +832,7 @@ async fn conflicted_branch_is_retained_for_sync_but_not_overlaid_on_cloud_histor
     let mut base = Snapshot::new();
     base.session = Some(SessionId::new("session"));
     outbox.initialize(&config(), &base, 5).await.unwrap();
-    outbox.enqueue(&request("divergent-run")).await.unwrap();
+    outbox.enqueue(&request("divergent-run"), true).await.unwrap();
 
     let recovered = recover_snapshot(path, "owner".into(), "session".into(), Some((base, 6)))
         .await
@@ -863,7 +866,7 @@ async fn successful_cloud_list_suppresses_deleted_cache_but_keeps_local_work() {
         "a cloud-deleted acknowledged cache row stays deleted"
     );
 
-    outbox.enqueue(&request("local-run")).await.unwrap();
+    outbox.enqueue(&request("local-run"), true).await.unwrap();
     let with_local_work = merge_local_summaries(path.clone(), "owner".into(), vec![], true)
         .await
         .unwrap();
@@ -986,4 +989,46 @@ async fn cloud_only_live_run_is_not_misclassified_as_a_local_restart() {
     );
     assert!(!recovered.pending);
     assert!(!recovered.needs_snapshot_publication);
+}
+
+#[tokio::test]
+async fn non_replayable_enqueue_writes_replayable_zero_and_skips_crash_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbox.sqlite3");
+    let outbox = TrajectoryOutbox::new(path.clone(), "owner", "session-diag");
+    outbox
+        .initialize(&config(), &Snapshot::new(), 0)
+        .await
+        .unwrap();
+    let batch = outbox
+        .enqueue(
+            &request_with_event(
+                "run-diag",
+                AgentEvent::Trace {
+                    run: Some(RunId::new("run-diag")),
+                    source: "agent_loop".into(),
+                    payload: json!({"type": "note"}),
+                },
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let conn = open(&path).unwrap();
+    let replayable: bool = conn
+        .query_row(
+            "SELECT replayable FROM trajectory_outbox WHERE batch_id = ?1",
+            params![batch.batch_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!replayable);
+    assert!(!outbox.pending().await.unwrap().is_empty());
+
+    let recovered = recover_snapshot(path, "owner".into(), "session-diag".into(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recovered.snapshot.runs.is_empty());
+    assert!(recovered.pending);
 }

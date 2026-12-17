@@ -177,16 +177,16 @@ export function createAuthActions(set: SessionSet, get: SessionGet): Pick<Sessio
   },
 
   signOutAuth: async () => {
-    // A Clark Code key is account-scoped. Removing the local binding prevents
-    // the next user from silently consuming access owned by this account.
-    resetCloudHistory();
-    resetStableOrder();
     try {
       await authSignOut();
     } catch (error) {
       set({ error: `Could not sign out safely: ${String(error)}` });
       return;
     }
+    // A Clark Code key is account-scoped. Removing the local binding prevents
+    // the next user from silently consuming access owned by this account.
+    resetCloudHistory();
+    resetStableOrder();
     get().endSession({ force: true });
     useSpecialistStore.getState().setAccountScope(null);
     // Drop the in-memory history entirely so the signed-out (and any next)

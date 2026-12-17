@@ -102,11 +102,21 @@ pub async fn desktop_conv_list(
     }
     let merged = crate::trajectory::merge_local_summaries(
         crate::trajectory::outbox_path(&app)?,
-        access.owner_scope,
+        access.owner_scope.clone(),
         source.rows,
         source.cloud_available,
     )
     .await?;
+    for row in &merged {
+        if let (Some(id), Some(rev)) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("rev").and_then(Value::as_i64),
+        ) {
+            state
+                .cloud_sync
+                .record_server_rev(&access.owner_scope, id, rev);
+        }
+    }
     Ok(Value::Array(merged))
 }
 
@@ -198,6 +208,15 @@ pub async fn desktop_conv_get(
     }
     let outbox_path = crate::trajectory::outbox_path(&app)?;
     let owner_scope = access.owner_scope.clone();
+    let loaded_rev = cloud_detail
+        .as_ref()
+        .and_then(|detail| detail.get("rev").and_then(Value::as_i64));
+    state.cloud_sync.record_loaded(
+        &owner_scope,
+        &id,
+        loaded_rev,
+        cloud_timeline_offset,
+    );
     let recovered = crate::trajectory::recover_snapshot(
         outbox_path.clone(),
         owner_scope.clone(),
@@ -420,4 +439,46 @@ pub async fn desktop_conv_commit_pending(
         commit.mutation_id,
     )
     .await
+}
+
+#[tauri::command]
+pub async fn desktop_conv_sync_enqueue(
+    app: AppHandle,
+    request: crate::cloud_sync::ConversationSyncEnqueue,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let access = current_account_access(state.inner()).await?;
+    let backend = Arc::new(crate::cloud_sync::TauriSyncBackend::new(
+        app,
+        state.inner().clone(),
+    ));
+    let _ = state
+        .cloud_sync
+        .enqueue(&access.owner_scope, request, backend)
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_conv_sync_flush(
+    app: AppHandle,
+    timeout_ms: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let access = current_account_access(state.inner()).await?;
+    let backend = Arc::new(crate::cloud_sync::TauriSyncBackend::new(
+        app,
+        state.inner().clone(),
+    ));
+    let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(5_000));
+    Ok(state
+        .cloud_sync
+        .flush_durable(&access.owner_scope, backend, timeout)
+        .await)
+}
+
+#[tauri::command]
+pub async fn desktop_conv_sync_reset(state: State<'_, AppState>) -> Result<(), String> {
+    state.cloud_sync.reset();
+    Ok(())
 }

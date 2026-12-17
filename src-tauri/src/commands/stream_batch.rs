@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agent_core::{AgentEvent, ContentBlock, ToolCallPatch, ToolStatus};
+use agent_core::{AgentEvent, ContentBlock};
 use futures::{Stream, StreamExt};
 use tokio::time::{timeout_at, Instant};
 
@@ -39,19 +39,6 @@ where
     Some(coalesce_batch(events))
 }
 
-fn is_append_content_patch(patch: &ToolCallPatch) -> bool {
-    patch.title.is_none()
-        && patch.kind.is_none()
-        && patch.raw_input.is_none()
-        && patch.locations.is_none()
-        && patch.progress.is_none()
-        && patch.replace_content.is_none()
-        && patch.replace_input.is_none()
-        && patch.append_input.is_empty()
-        && matches!(patch.status, None | Some(ToolStatus::InProgress))
-        && !patch.append_content.is_empty()
-}
-
 fn append_content_blocks(target: &mut Vec<ContentBlock>, incoming: &[ContentBlock]) {
     for block in incoming {
         match (target.last_mut(), block) {
@@ -83,13 +70,79 @@ fn coalesce_batch(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
                 },
             ) if prev_run == next_run
                 && prev_id == next_id
-                && is_append_content_patch(prev_patch)
-                && is_append_content_patch(next_patch) =>
+                && prev_patch.is_ephemeral_stream_delta()
+                && next_patch.is_ephemeral_stream_delta() =>
             {
                 if prev_patch.status.is_none() {
                     prev_patch.status = next_patch.status;
                 }
                 append_content_blocks(&mut prev_patch.append_content, &next_patch.append_content);
+            }
+            (
+                Some(AgentEvent::ToolCallUpdate {
+                    run: prev_run,
+                    id: prev_id,
+                    patch: prev_patch,
+                }),
+                AgentEvent::ToolCallUpdate {
+                    run: next_run,
+                    id: next_id,
+                    patch: next_patch,
+                },
+            ) if prev_run == next_run
+                && prev_id == next_id
+                && prev_patch.is_ephemeral_input_delta()
+                && next_patch.is_ephemeral_input_delta() =>
+            {
+                if prev_patch.status.is_none() {
+                    prev_patch.status = next_patch.status;
+                }
+                prev_patch.append_input.push_str(&next_patch.append_input);
+            }
+            (
+                Some(AgentEvent::MessageChunk {
+                    run: prev_run,
+                    role: prev_role,
+                    delta: ContentBlock::Text { text: existing },
+                }),
+                AgentEvent::MessageChunk {
+                    run: next_run,
+                    role: next_role,
+                    delta: ContentBlock::Text { text: addition },
+                },
+            ) if prev_run == next_run && prev_role == next_role => {
+                existing.push_str(addition);
+            }
+            (
+                Some(AgentEvent::MessageChunk {
+                    run: prev_run,
+                    role: prev_role,
+                    delta: ContentBlock::Thinking { text: existing },
+                }),
+                AgentEvent::MessageChunk {
+                    run: next_run,
+                    role: next_role,
+                    delta: ContentBlock::Thinking { text: addition },
+                },
+            ) if prev_run == next_run && prev_role == next_role => {
+                existing.push_str(addition);
+            }
+            (
+                Some(AgentEvent::FanOut {
+                    run: prev_run,
+                    parent: prev_parent,
+                    agent: prev_agent,
+                }),
+                AgentEvent::FanOut {
+                    run: next_run,
+                    parent: next_parent,
+                    agent: next_agent,
+                },
+            ) if prev_run == next_run
+                && prev_parent == next_parent
+                && prev_agent.id == next_agent.id =>
+            {
+                *prev_agent = next_agent.clone();
             }
             _ => out.push(event),
         }
@@ -100,7 +153,10 @@ fn coalesce_batch(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::{RunId, RunOutcome, RunStatus};
+    use agent_core::{
+        FanOutAgent, FanOutStatus, Role, RunId, RunOutcome, RunStatus, ToolCallId, ToolCallPatch,
+        ToolStatus,
+    };
     use futures::stream;
 
     fn started(index: usize) -> AgentEvent {
@@ -181,5 +237,114 @@ mod tests {
         }
         assert!(matches!(&batch[1], AgentEvent::ToolCallUpdate { id, .. } if id == &ToolCallId::new("call-b")));
         assert!(matches!(&batch[2], AgentEvent::ToolCallUpdate { id, patch, .. } if id == &ToolCallId::new("call-a") && patch.status == Some(ToolStatus::Completed)));
+    }
+
+    #[tokio::test]
+    async fn coalesces_message_chunks_input_deltas_and_fan_out_updates() {
+        let run = RunId::new("run-1");
+        let tool_id = ToolCallId::new("call-write");
+        let parent_id = ToolCallId::new("map-1");
+
+        let events = vec![
+            AgentEvent::MessageChunk {
+                run: run.clone(),
+                role: Role::Agent,
+                delta: ContentBlock::thinking("think 1 "),
+            },
+            AgentEvent::MessageChunk {
+                run: run.clone(),
+                role: Role::Agent,
+                delta: ContentBlock::thinking("think 2"),
+            },
+            AgentEvent::MessageChunk {
+                run: run.clone(),
+                role: Role::Agent,
+                delta: ContentBlock::text("hello "),
+            },
+            AgentEvent::MessageChunk {
+                run: run.clone(),
+                role: Role::Agent,
+                delta: ContentBlock::text("world"),
+            },
+            AgentEvent::ToolCallUpdate {
+                run: run.clone(),
+                id: tool_id.clone(),
+                patch: ToolCallPatch {
+                    append_input: "{\"a\":".into(),
+                    ..Default::default()
+                },
+            },
+            AgentEvent::ToolCallUpdate {
+                run: run.clone(),
+                id: tool_id.clone(),
+                patch: ToolCallPatch {
+                    status: Some(ToolStatus::InProgress),
+                    append_input: "1}".into(),
+                    ..Default::default()
+                },
+            },
+            AgentEvent::FanOut {
+                run: run.clone(),
+                parent: parent_id.clone(),
+                agent: FanOutAgent {
+                    id: "worker-1".into(),
+                    label: "r1".into(),
+                    status: FanOutStatus::Running,
+                    objective: None,
+                    activity: Some("step 1".into()),
+                    result: None,
+                    attempt: None,
+                    started_at_ms: None,
+                    updated_at_ms: None,
+                },
+            },
+            AgentEvent::FanOut {
+                run: run.clone(),
+                parent: parent_id.clone(),
+                agent: FanOutAgent {
+                    id: "worker-1".into(),
+                    label: "r1".into(),
+                    status: FanOutStatus::Done,
+                    objective: None,
+                    activity: Some("done".into()),
+                    result: Some("ok".into()),
+                    attempt: None,
+                    started_at_ms: None,
+                    updated_at_ms: None,
+                },
+            },
+        ];
+
+        let mut input = stream::iter(events);
+        let batch = next_event_batch(&mut input).await.unwrap();
+        assert_eq!(batch.len(), 4);
+        assert!(matches!(
+            &batch[0],
+            AgentEvent::MessageChunk {
+                delta: ContentBlock::Thinking { text },
+                ..
+            } if text == "think 1 think 2"
+        ));
+        assert!(matches!(
+            &batch[1],
+            AgentEvent::MessageChunk {
+                delta: ContentBlock::Text { text },
+                ..
+            } if text == "hello world"
+        ));
+        assert!(matches!(
+            &batch[2],
+            AgentEvent::ToolCallUpdate {
+                patch,
+                ..
+            } if patch.append_input == "{\"a\":1}" && patch.status == Some(ToolStatus::InProgress)
+        ));
+        assert!(matches!(
+            &batch[3],
+            AgentEvent::FanOut {
+                agent,
+                ..
+            } if agent.status == FanOutStatus::Done && agent.result.as_deref() == Some("ok")
+        ));
     }
 }

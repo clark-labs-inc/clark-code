@@ -144,6 +144,13 @@ export class TauriBridge implements CoreBridge {
     };
   }
 
+  onCloudConversationConflict(handler: (conversationId: string) => void): () => void {
+    const unlisten = listen<string>("cloud-conversation-conflict", (event) => handler(event.payload));
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }
+
   prompt(
     sessionId: string,
     blocks: ContentBlock[],

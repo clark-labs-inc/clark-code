@@ -243,10 +243,13 @@ pub(super) fn recover_sync(
                 .collect::<Result<Vec<_>, String>>()?;
             let outbox = TrajectoryOutbox::new(path.to_path_buf(), owner_scope, conversation_id);
             checkpoint_seq = outbox
-                .enqueue_sync(AppendRequest {
-                    conversation,
-                    events: records,
-                })?
+                .enqueue_sync(
+                    AppendRequest {
+                        conversation,
+                        events: records,
+                    },
+                    true,
+                )?
                 .local_seq;
             conn.execute(
                 r#"UPDATE journal_conversation SET local_live = 0

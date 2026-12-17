@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_core::AgentEvent;
+use agent_core::{AgentEvent, EventDurability};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -26,7 +26,7 @@ pub(crate) use outbox::{
     acknowledge_snapshot_publication, commit_pending_snapshot, delete_conversation,
     interrupt_live_runs, interrupt_run, mark_staged_artifact_uploaded, merge_local_summaries,
     migrate_legacy_database, publication_snapshot, quarantine_snapshot_branch, recover_snapshot,
-    set_archived, stage_artifact, staged_artifact, wait_for_acknowledged_prefix,
+    set_archived, stage_artifact, staged_artifact,
 };
 
 const BUILD_GIT_SHA: &str = env!("CLARK_BUILD_GIT_SHA");
@@ -182,11 +182,18 @@ impl CloudTrajectoryClient {
     /// Durably enqueue events, then trigger a single-flight background cloud
     /// flush. The render path waits only for SQLite, never for network backoff.
     pub async fn append(&self, events: &[AgentEvent]) -> Result<i64, String> {
-        if events.is_empty() {
+        let persistable: Vec<&AgentEvent> = events
+            .iter()
+            .filter(|event| event.durability() != EventDurability::Ephemeral)
+            .collect();
+        if persistable.is_empty() {
             return Ok(0);
         }
-        let first_timestamp = reserve_timestamps(events.len());
-        let records = events
+        let replayable = persistable
+            .iter()
+            .any(|event| event.durability() == EventDurability::Durable);
+        let first_timestamp = reserve_timestamps(persistable.len());
+        let records = persistable
             .iter()
             .enumerate()
             .map(|(offset, event)| {
@@ -231,7 +238,7 @@ impl CloudTrajectoryClient {
                 conversation: conversation.clone(),
                 events: chunk.to_vec(),
             };
-            let batch = self.outbox.enqueue(&request).await?;
+            let batch = self.outbox.enqueue(&request, replayable).await?;
             last_local_seq = batch.local_seq;
         }
         self.trigger_flush();
@@ -721,5 +728,172 @@ mod tests {
         assert!(plan.deliveries[0].batch_ids.is_empty());
         assert!(plan.deliveries[1].batch_ids.is_empty());
         assert_eq!(plan.deliveries[2].batch_ids, vec!["batch-2"]);
+    }
+
+    struct CountingCloudBoundary {
+        appends: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl super::TrajectoryCloudBoundary for CountingCloudBoundary {
+        async fn append(
+            &self,
+            _conversation_id: &str,
+            _request: &AppendRequest,
+        ) -> Result<crate::commands::ProductCloudOutcome, String> {
+            self.appends
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::commands::ProductCloudOutcome::Unavailable(
+                "offline in test".into(),
+            ))
+        }
+        fn emit_auth_expired(&self) {}
+        fn emit_sync_warning(&self, _message: &str) {}
+        fn emit_conversation_deleted(&self, _conversation_id: &str) {}
+    }
+
+    fn test_client(
+        path: std::path::PathBuf,
+    ) -> (
+        super::CloudTrajectoryClient,
+        std::sync::Arc<CountingCloudBoundary>,
+    ) {
+        let boundary = std::sync::Arc::new(CountingCloudBoundary {
+            appends: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let client = super::CloudTrajectoryClient::with_cloud_boundary(
+            "conv-durability".into(),
+            super::CloudTrajectoryConfig {
+                title: "Durability".into(),
+                provider: "local".into(),
+                project: None,
+                repository_fingerprint: None,
+                remote_host: None,
+                mode: None,
+                metadata: json!({}),
+            },
+            "owner".into(),
+            crate::state::AppState::new(),
+            boundary.clone(),
+            path,
+        );
+        (client, boundary)
+    }
+
+    #[tokio::test]
+    async fn ephemeral_tool_deltas_and_fanout_do_not_write_to_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.sqlite3");
+        let (client, boundary) = test_client(path);
+        client
+            .initialize(&agent_core::Snapshot::new(), 0)
+            .await
+            .unwrap();
+
+        let seq = client
+            .append(&[
+                agent_core::AgentEvent::ToolCallUpdate {
+                    run: agent_core::RunId::new("run-1"),
+                    id: agent_core::ToolCallId::new("call-1"),
+                    patch: agent_core::ToolCallPatch {
+                        status: Some(agent_core::ToolStatus::InProgress),
+                        append_content: vec![agent_core::ContentBlock::text("line 1\r\n")],
+                        ..Default::default()
+                    },
+                },
+                agent_core::AgentEvent::ToolCallUpdate {
+                    run: agent_core::RunId::new("run-1"),
+                    id: agent_core::ToolCallId::new("call-1"),
+                    patch: agent_core::ToolCallPatch {
+                        append_input: "{\"k\":1}".into(),
+                        ..Default::default()
+                    },
+                },
+                agent_core::AgentEvent::FanOut {
+                    run: agent_core::RunId::new("run-1"),
+                    parent: agent_core::ToolCallId::new("map-1"),
+                    agent: agent_core::FanOutAgent {
+                        id: "child-1".into(),
+                        label: "worker".into(),
+                        status: agent_core::FanOutStatus::Running,
+                        objective: None,
+                        activity: None,
+                        result: None,
+                        attempt: None,
+                        started_at_ms: None,
+                        updated_at_ms: None,
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+
+        assert_eq!(seq, 0);
+        assert!(client.outbox.pending().await.unwrap().is_empty());
+        assert_eq!(boundary.appends.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pure_trace_batch_is_marked_non_replayable_at_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.sqlite3");
+        let (client, _) = test_client(path.clone());
+        client
+            .initialize(&agent_core::Snapshot::new(), 0)
+            .await
+            .unwrap();
+
+        let seq = client
+            .append(&[agent_core::AgentEvent::Trace {
+                run: Some(agent_core::RunId::new("run-1")),
+                source: "agent_loop".into(),
+                payload: json!({"type": "note"}),
+            }])
+            .await
+            .unwrap();
+        assert!(seq > 0);
+        let conn = crate::trajectory::outbox::open_for_test(&path);
+        let replayable: bool = conn
+            .query_row(
+                "SELECT replayable FROM trajectory_outbox WHERE local_seq = ?1",
+                rusqlite::params![seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!replayable);
+    }
+
+    #[tokio::test]
+    async fn durable_terminal_tool_update_still_writes_replayable_outbox_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.sqlite3");
+        let (client, _) = test_client(path.clone());
+        client
+            .initialize(&agent_core::Snapshot::new(), 0)
+            .await
+            .unwrap();
+
+        let seq = client
+            .append(&[agent_core::AgentEvent::ToolCallUpdate {
+                run: agent_core::RunId::new("run-1"),
+                id: agent_core::ToolCallId::new("call-1"),
+                patch: agent_core::ToolCallPatch {
+                    status: Some(agent_core::ToolStatus::Completed),
+                    replace_content: Some(vec![agent_core::ContentBlock::text("done")]),
+                    ..Default::default()
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(seq > 0);
+        let conn = crate::trajectory::outbox::open_for_test(&path);
+        let replayable: bool = conn
+            .query_row(
+                "SELECT replayable FROM trajectory_outbox WHERE local_seq = ?1",
+                rusqlite::params![seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(replayable);
     }
 }

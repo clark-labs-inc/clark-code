@@ -379,6 +379,9 @@ export interface CoreBridge {
   /** Another device deleted a live conversation. The desktop must stop its
    * local session rather than recreate that cloud history. */
   onCloudConversationDeleted?(handler: (conversationId: string) => void): () => void;
+  /** Product cloud rejected a stale snapshot revision; the desktop must stop
+   * syncing its local branch until the conversation is reloaded. */
+  onCloudConversationConflict?(handler: (conversationId: string) => void): () => void;
   prompt(
     sessionId: string,
     blocks: ContentBlock[],

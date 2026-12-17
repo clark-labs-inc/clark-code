@@ -377,7 +377,9 @@ async fn drain_provider_stream(
             for event in &events {
                 apply(&mut session.snapshot, event);
             }
-            session.snapshot.history_checkpoint = Some(checkpoint);
+            if checkpoint > 0 {
+                session.snapshot.history_checkpoint = Some(checkpoint);
+            }
             session.snapshot.clone()
         };
         crate::snapshot_emit::emit_snapshot(app, &snapshot);

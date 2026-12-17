@@ -315,6 +315,9 @@ export function createAppActions(set: SessionSet, get: SessionGet): AppActions {
       bridge.onCloudConversationDeleted?.((conversationId) => {
         handleCloudConversationDeleted(set, get, bridge, conversationId);
       });
+      bridge.onCloudConversationConflict?.((conversationId) => {
+        handleCloudHistoryConflict(set, get, bridge, conversationId);
+      });
       onCloudHistoryConflict((conversationId) => {
         handleCloudHistoryConflict(set, get, bridge, conversationId);
       });

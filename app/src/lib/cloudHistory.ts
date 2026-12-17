@@ -1,14 +1,10 @@
 // Product-cloud storage for conversation history.
 //
 // The cloud database is the SOURCE OF TRUTH for chats: the list comes from
-// `cloudList`, transcripts from `cloudGet`, and mutations use `cloudPut` /
-// `cloudSetArchived` / `cloudDelete`. The Rust bridge maintains an
-// account-scoped SQLite outbox and acknowledged snapshot cache for atomic local
-// writes, offline delivery, and restart recovery; it reconciles against cloud
-// revisions and cannot overwrite a newer cloud snapshot. The native host binds
-// the validated product account to local records, so the WebView cannot
-// select another account's partition. Cloud sync is available only in the
-// desktop app for a native-retained signed-in account.
+// `cloudList`, transcripts from `cloudGet`, and mutations use `scheduleCloudPut` /
+// `cloudSetArchived` / `cloudDelete`. Native `CloudSyncEngine` owns revision
+// monotonicity, bounded live throttling, coalescing, SQLite durability, retry
+// scheduling, and conflict/delete fencing. The WebView stays a thin boundary.
 
 import { invoke } from "@tauri-apps/api/core";
 import { normalizeSnapshot, type Snapshot, type TranscriptPage } from "../core-bridge/types";
@@ -21,11 +17,7 @@ import {
   type CloudDetail,
   type CloudSummary,
 } from "./cloudHistoryTypes";
-import { CloudLiveCheckpointBounds } from "./cloudLiveCheckpoint";
-import {
-  repositoryFingerprintForRoot,
-  repositoryIdentityForRoot,
-} from "./repositoryKnowledge";
+import { repositoryFingerprintForRoot } from "./repositoryKnowledge";
 import {
   configureArtifactCloudCredentials,
   prepareArtifactCloudDurability,
@@ -57,27 +49,17 @@ export async function cloudList(c: CloudCreds): Promise<ConversationMeta[]> {
   const epoch = cloudHistoryEpoch;
   const rows = await invoke<CloudSummary[] | null>("desktop_conv_list");
   if (epoch !== cloudHistoryEpoch || !sameCloudOwner(configuredCreds, c)) return [];
-  const summaries = (rows ?? []).map(metaFromSummary);
-  for (const summary of summaries) serverRevisions.set(summary.id, summary.rev ?? 0);
-  return summaries;
+  return (rows ?? []).map(metaFromSummary);
 }
 
 /** Fetch one cloud conversation's snapshot, or null if absent. */
 export async function cloudGet(c: CloudCreds, id: string): Promise<Snapshot | null> {
   const epoch = cloudHistoryEpoch;
-  const detail = await invoke<CloudDetail | null>("desktop_conv_get", {
-    id,
-  });
+  const detail = await invoke<CloudDetail | null>("desktop_conv_get", { id });
   if (epoch !== cloudHistoryEpoch || !sameCloudOwner(configuredCreds, c)) return null;
-  if (typeof detail?.rev === "number") {
-    serverRevisions.set(id, detail.rev);
-    conflicted.delete(id);
-  }
-  liveCheckpointBounds.record(id, detail?.sealedThrough);
   // Durable cloud history can outlive the snapshot schema that produced it.
   // Normalize legacy planning rows before the snapshot crosses the native
-  // `session_configure_cloud` boundary, whose Rust enum intentionally accepts
-  // only the current typed timeline variants.
+  // `session_configure_cloud` boundary.
   const normalizedWire = detail?.snapshot ? normalizeSnapshot(detail.snapshot) : null;
   const providerOutputQuarantined = Boolean(
     detail?.snapshot
@@ -93,10 +75,8 @@ export async function cloudGet(c: CloudCreds, id: string): Promise<Snapshot | nu
     const meta = metaFromDetail(detail);
     if (meta) {
       // Native recovery already wrote the terminal events to its durable outbox.
-      // Publish the exact recovered projection once that prefix is acknowledged;
-      // otherwise mobile keeps reading the pre-restart running snapshot forever.
-      // The same write permanently removes quarantined provider residue instead
-      // of merely hiding it in this renderer.
+      // Publish the recovered projection so mobile stops seeing a stale running
+      // state, or permanently scrub quarantined provider residue.
       scheduleCloudPut(c, meta, snapshot, "idle", detail.snapshotPendingMutationId);
     }
   }
@@ -120,91 +100,7 @@ export async function cloudGetTranscriptPages(
   return pages;
 }
 
-/** Upsert a conversation snapshot with optimistic concurrency. The stable
- * mutation ID makes a retry idempotent; a mismatched base revision conflicts. */
-async function cloudPut(
-  c: CloudCreds,
-  meta: ConversationMeta,
-  rev: number,
-  status: "running" | "idle",
-  baseRev: number,
-  mutationId: string,
-  retryAttempt: number,
-  shouldSend: () => boolean = () => true,
-): Promise<CloudPublicationResult> {
-  const repositoryFingerprint = meta.project
-    ? await repositoryFingerprintForRoot(meta.project, c.accountScope)
-    : null;
-  if (!shouldSend()) throw new CloudWriteCancelled();
-  const summary = await invoke<CloudPublicationResult>("desktop_conv_publish", {
-    publication: {
-      id: meta.id,
-      title: meta.title,
-      provider: meta.provider,
-      project: meta.project ?? null,
-      repositoryFingerprint,
-      remoteHost: meta.remoteHost ?? null,
-      mode: meta.mode ?? null,
-      titleLocked: meta.titleLocked ?? false,
-      specialistContext: meta.specialist ?? null,
-      rev,
-      status,
-      baseRev,
-      mutationId,
-      retryAttempt,
-    },
-  });
-  return summary;
-}
-
-type CloudPublicationResult =
-  | { outcome: "published"; rev: number; sealedThrough: number; large: boolean }
-  | { outcome: "superseded" }
-  | { outcome: "retry"; message: string; retryAfterMs: number }
-  | { outcome: "conflict" | "deleted" | "rejected"; message: string };
-
-class CloudPublicationFailure extends Error {
-  constructor(
-    readonly outcome: Exclude<CloudPublicationResult["outcome"], "published" | "superseded">,
-    message: string,
-    readonly retryAfterMs?: number,
-  ) {
-    super(message);
-  }
-}
-
-// --- Single-flight, coalescing write pipeline -----------------------------
-//
-// Per conversation we keep at most one PUT in flight and at most one queued
-// "latest" snapshot. Rapid saves collapse to the newest; transient failures
-// retry with bounded backoff (idempotent on the server, so retries are safe and
-// never duplicate). This keeps writes fast and non-blocking and gives at-most-
-// one in-flight delivery per conversation.
-
-interface PendingPush {
-  creds: CloudCreds;
-  meta: ConversationMeta;
-  snapshot: Snapshot;
-  rev: number;
-  status: "running" | "idle";
-  mutationId: string;
-  epoch: number;
-}
-
-const inflight = new Map<string, string>();
-const pending = new Map<string, PendingPush>();
-const locallyDurableMutations = new Set<string>();
-const checkpointChains = new Map<string, Promise<void>>();
-// Fingerprint of the last successfully-PUT payload per conversation. Skipping
-// byte-identical re-sends matters twice over: it saves the upload itself, and
-// because rev is a timestamp (always "newer"), a no-op PUT would also make
-// every mobile/web poller re-download the full snapshot it already has.
-const lastSent = new Map<string, string>();
-const liveCheckpointBounds = new CloudLiveCheckpointBounds();
-const serverRevisions = new Map<string, number>();
-const conflicted = new Set<string>();
-const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const retryAttempts = new Map<string, number>();
+const enqueueChains = new Map<string, Promise<void>>();
 const deleting = new Set<string>();
 const deleteGenerations = new Map<string, number>();
 let cloudHistoryEpoch = 0;
@@ -212,9 +108,6 @@ let nextDeleteGeneration = 0;
 let configuredCreds: CloudCreds | null = null;
 let conflictHandler: ((conversationId: string) => void) | null = null;
 let warningHandler: ((message: string) => void) | null = null;
-
-const RETRY_INITIAL_DELAY_MS = 1_000;
-const RETRY_MAX_DELAY_MS = 30_000;
 
 function sameCreds(left: CloudCreds | null, right: CloudCreds | null): boolean {
   return left?.accountScope === right?.accountScope;
@@ -232,62 +125,21 @@ export function configureCloudHistoryCredentials(creds: CloudCreds | null): void
   configureArtifactCloudCredentials(configuredCreds);
 }
 
-/** Stop all queued retry work at an account boundary. In-flight requests cannot
- * be cancelled after crossing the native boundary, but their completions are
- * fenced by this epoch and therefore cannot requeue or repopulate local state. */
+/** Stop all queued sync work at an account boundary. */
 export function resetCloudHistory(): void {
+  const wasActive = configuredCreds !== null || enqueueChains.size > 0;
   cloudHistoryEpoch += 1;
   configuredCreds = null;
-  for (const timer of retryTimers.values()) clearTimeout(timer);
-  retryTimers.clear();
-  retryAttempts.clear();
-  pending.clear();
-  inflight.clear();
-  locallyDurableMutations.clear();
-  lastSent.clear();
-  serverRevisions.clear();
-  conflicted.clear();
-  liveCheckpointBounds.clear();
+  enqueueChains.clear();
   deleting.clear();
   deleteGenerations.clear();
   resetArtifactCloudSync();
-}
-
-function jobIsCurrent(id: string, job: PendingPush): boolean {
-  return job.epoch === cloudHistoryEpoch && !deleting.has(id);
-}
-
-class CloudWriteCancelled extends Error {}
-
-function clearRetry(id: string): void {
-  const timer = retryTimers.get(id);
-  if (timer !== undefined) clearTimeout(timer);
-  retryTimers.delete(id);
-}
-
-function retryPendingPush(id: string, requestedDelayMs?: number): void {
-  const job = pending.get(id);
-  if (
-    retryTimers.has(id)
-    || conflicted.has(id)
-    || !job
-    || !jobIsCurrent(id, job)
-    || !configuredCreds
-  ) {
-    return;
+  if (wasActive && isTauri()) {
+    void invoke("desktop_conv_sync_reset").catch(() => {});
   }
-  const attempts = retryAttempts.get(id) ?? 0;
-  retryAttempts.set(id, attempts + 1);
-  const delay = requestedDelayMs ?? Math.min(RETRY_INITIAL_DELAY_MS * (2 ** attempts), RETRY_MAX_DELAY_MS);
-  const timer = setTimeout(() => {
-    retryTimers.delete(id);
-    void drainPush(id);
-  }, delay);
-  retryTimers.set(id, timer);
 }
 
-/** The store installs this once so a concurrent-device write conflict is
- * visible and the stale snapshot is not retried forever. */
+/** Compatibility hook retained alongside native `cloud-conversation-conflict`. */
 export function onCloudHistoryConflict(handler: (conversationId: string) => void): () => void {
   conflictHandler = handler;
   return () => {
@@ -295,8 +147,7 @@ export function onCloudHistoryConflict(handler: (conversationId: string) => void
   };
 }
 
-/** The store installs this once so permanent client-side sync failures are as
- * visible as native outbox delivery warnings. */
+/** Subscribe to client-side artifact sync warnings routed from `cloudArtifacts`. */
 export function onCloudHistoryWarning(handler: (message: string) => void): () => void {
   warningHandler = handler;
   return () => {
@@ -304,35 +155,7 @@ export function onCloudHistoryWarning(handler: (message: string) => void): () =>
   };
 }
 
-function mutationId(): string {
-  return globalThis.crypto?.randomUUID?.()
-    ?? `desktop-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-/** Tiny FNV-1a content hash — collision odds are negligible here, and the
- *  worst case is one skipped upload that the next real change re-syncs. */
-function fingerprint(job: PendingPush, snapshotJson: string): string {
-  const m = job.meta;
-  const payload = [
-    m.title,
-    m.provider,
-    m.project ?? "",
-    m.project ? repositoryIdentityForRoot(m.project)?.fingerprint ?? "" : "",
-    m.remoteHost ?? "",
-    m.mode ?? "",
-    m.titleLocked ? "1" : "0",
-    job.status,
-    snapshotJson,
-  ].join(" ");
-  let h = 0x811c9dc5;
-  for (let i = 0; i < payload.length; i++) {
-    h ^= payload.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return `${(h >>> 0).toString(16)}:${payload.length}`;
-}
-
-/** Queue a conversation snapshot for cloud sync (coalesced + single-flight). */
+/** Forward a snapshot update to native `CloudSyncEngine`. */
 export function scheduleCloudPut(
   creds: CloudCreds,
   meta: ConversationMeta,
@@ -341,238 +164,76 @@ export function scheduleCloudPut(
   pendingMutationId?: string,
   artifactsAlreadyScheduled = false,
 ): void {
-  // Never let a stale render callback resurrect work after sign-out or switch
-  // an account's queued transcript onto a different native account generation.
   if (!sameCreds(configuredCreds, creds) || deleting.has(meta.id)) return;
-  // A stale branch stays read-only until cloudGet reloads its exact base.
-  if (conflicted.has(meta.id)) return;
-  if (status === "running" && liveCheckpointBounds.deferLive(meta.id, snapshot)) return;
-  // Monotonic rev: pushes now also happen mid-run (throttled), where the
-  // timeline length is stable while message text grows — so a length-based
-  // rev would make the server drop streamed updates as stale. A millisecond
-  // Assign a strictly increasing rev even when first text and run start occur
-  // in the same millisecond; conditional mobile reads must see the new body.
-  // The acknowledged cloud rev preserves this order across restarts. Nothing
-  // reads the rev back as a length — it is purely an ordering token.
-  const rev = liveCheckpointBounds.nextRevision(meta.id, Date.now(), serverRevisions.get(meta.id) ?? meta.rev ?? 0);
   if (!artifactsAlreadyScheduled) {
     scheduleArtifactCloudSync(creds, meta.id, snapshot, () => {
       const current = configuredCreds;
-      // The callback is the completion of this exact artifact scheduling pass.
-      // Skip rediscovery here so an idle same-digest native receipt cannot form
-      // an onReady -> schedule -> restage loop. A later external snapshot still
-      // revalidates its final bytes.
       if (current) scheduleCloudPut(current, meta, snapshot, status, undefined, true);
     }, warningHandler ?? undefined, status === "idle");
   }
   const cloudSafeSnapshot = snapshotForArtifactCloud(meta.id, snapshot);
-  clearRetry(meta.id);
-  pending.set(meta.id, {
-    creds,
-    meta,
-    snapshot: cloudSafeSnapshot,
-    rev,
-    status,
-    mutationId: pendingMutationId ?? mutationId(),
-    epoch: cloudHistoryEpoch,
-  });
-  void drainPush(meta.id);
-}
-
-/** Wait until every queued/in-flight snapshot and artifact has crossed the
- * native durable boundary. Cloud replay may continue after this returns: an
- * update is restart-safe once native storage owns the exact pending mutation. */
-export async function prepareCloudDurability(timeoutMs = 5000): Promise<boolean> {
-  const startedAt = Date.now();
-  if (!(await prepareArtifactCloudDurability(timeoutMs))) return false;
-  for (const id of [...pending.keys()]) void drainPush(id);
-  const deadline = startedAt + timeoutMs;
-  const hasUndurableSnapshot = () =>
-    [...pending.values()].some((job) => !locallyDurableMutations.has(job.mutationId))
-    || [...inflight.values()].some(
-      (mutationId) => !locallyDurableMutations.has(mutationId),
-    );
-  while (hasUndurableSnapshot()) {
-    if (Date.now() >= deadline) return false;
-    for (const [id, job] of pending) {
-      if (
-        locallyDurableMutations.has(job.mutationId)
-        || (inflight.has(id) && !locallyDurableMutations.has(inflight.get(id)!))
-      ) continue;
-      try {
-        await ensurePendingSnapshotDurable(id, job);
-      } catch {
-        return false;
-      }
+  const epoch = cloudHistoryEpoch;
+  const previous = enqueueChains.get(meta.id) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    if (epoch !== cloudHistoryEpoch || deleting.has(meta.id) || !sameCloudOwner(configuredCreds, creds)) {
+      return;
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  return true;
-}
-
-async function ensurePendingSnapshotDurable(id: string, job: PendingPush): Promise<void> {
-  if (locallyDurableMutations.has(job.mutationId)) return;
-  const creds = configuredCreds;
-  if (!creds || !sameCreds(creds, job.creds) || !jobIsCurrent(id, job)) {
-    throw new CloudWriteCancelled();
-  }
-  const repositoryFingerprint = job.meta.project
-    ? await repositoryFingerprintForRoot(job.meta.project, creds.accountScope)
-    : null;
-  const previous = checkpointChains.get(id) ?? Promise.resolve();
-  const checkpoint = previous.catch(() => {}).then(async () => {
-    if (!sameCreds(configuredCreds, creds) || !jobIsCurrent(id, job)) {
-      throw new CloudWriteCancelled();
+    const repositoryFingerprint = meta.project
+      ? await repositoryFingerprintForRoot(meta.project, creds.accountScope)
+      : null;
+    if (epoch !== cloudHistoryEpoch || deleting.has(meta.id) || !sameCloudOwner(configuredCreds, creds)) {
+      return;
     }
-    await invoke("desktop_conv_commit_pending", {
-      commit: {
-        id: job.meta.id,
-        title: job.meta.title,
-        provider: job.meta.provider,
-        project: job.meta.project ?? null,
+    await invoke("desktop_conv_sync_enqueue", {
+      request: {
+        id: meta.id,
+        title: meta.title,
+        provider: meta.provider,
+        project: meta.project ?? null,
         repositoryFingerprint,
-        remoteHost: job.meta.remoteHost ?? null,
-        mode: job.meta.mode ?? null,
-        titleLocked: job.meta.titleLocked ?? false,
-        specialistContext: job.meta.specialist ?? null,
-        baseRev: serverRevisions.get(id) ?? job.meta.rev ?? 0,
-        snapshot: job.snapshot,
-        status: job.status,
-        mutationId: job.mutationId,
+        remoteHost: meta.remoteHost ?? null,
+        mode: meta.mode ?? null,
+        titleLocked: meta.titleLocked ?? false,
+        specialistContext: meta.specialist ?? null,
+        fallbackRev: meta.rev ?? null,
+        status,
+        mutationId: pendingMutationId ?? null,
+        snapshot: cloudSafeSnapshot,
       },
     });
+  }).catch((error) => {
+    if (epoch === cloudHistoryEpoch && !deleting.has(meta.id)) {
+      warningHandler?.(`This conversation could not sync: ${String(error)}`);
+    }
   });
-  checkpointChains.set(id, checkpoint);
-  try {
-    await checkpoint;
-  } finally {
-    if (checkpointChains.get(id) === checkpoint) checkpointChains.delete(id);
-  }
-  if (!jobIsCurrent(id, job)) throw new CloudWriteCancelled();
-  locallyDurableMutations.add(job.mutationId);
+  enqueueChains.set(meta.id, next);
+  void next.finally(() => {
+    if (enqueueChains.get(meta.id) === next) enqueueChains.delete(meta.id);
+  });
 }
 
-async function drainPush(id: string): Promise<void> {
-  if (inflight.has(id) || deleting.has(id)) return; // already sending or deleting this conversation
-  const job = pending.get(id);
-  if (!job || !jobIsCurrent(id, job)) {
-    if (pending.get(id) === job) pending.delete(id);
-    return;
+/** Wait until every queued snapshot and artifact has crossed the native
+ * durable boundary. */
+export async function prepareCloudDurability(timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  if (!(await prepareArtifactCloudDurability(timeoutMs))) return false;
+  const pendingEnqueues = [...enqueueChains.values()];
+  if (pendingEnqueues.length > 0) {
+    const remainingForEnqueue = deadline - Date.now();
+    if (remainingForEnqueue <= 0) return false;
+    let settled = false;
+    await Promise.race([
+      Promise.allSettled(pendingEnqueues).then(() => { settled = true; }),
+      new Promise<void>((resolve) => setTimeout(resolve, remainingForEnqueue)),
+    ]);
+    if (!settled) return false;
   }
-  clearRetry(id);
-  pending.delete(id);
-  inflight.set(id, job.mutationId);
-  let ok = false;
-  try {
-    // Keep the no-op fingerprint bounded. Native recomputes and validates the
-    // actual page plan from the full durable snapshot before publication.
-    const boundedHead = liveCheckpointBounds.head(id, job.snapshot);
-    const mark = fingerprint(job, JSON.stringify(boundedHead));
-    if (lastSent.get(id) !== mark) {
-      const creds = configuredCreds;
-      if (!creds) throw new CloudWriteCancelled();
-      await ensurePendingSnapshotDurable(id, job);
-      const published = await cloudPut(
-        creds,
-        job.meta,
-        job.rev,
-        job.status,
-        serverRevisions.get(id) ?? job.meta.rev ?? 0,
-        job.mutationId,
-        retryAttempts.get(id) ?? 0,
-        () => jobIsCurrent(id, job) && sameCreds(configuredCreds, creds),
-      );
-      if (published.outcome !== "published" && published.outcome !== "superseded") {
-        throw new CloudPublicationFailure(
-          published.outcome,
-          published.message,
-          published.outcome === "retry" ? published.retryAfterMs : undefined,
-        );
-      }
-      if (published.outcome === "published" && jobIsCurrent(id, job)) {
-        serverRevisions.set(id, published.rev);
-        lastSent.set(id, mark);
-        liveCheckpointBounds.record(id, published.sealedThrough);
-      }
-    }
-    if (jobIsCurrent(id, job)) {
-      ok = true;
-      retryAttempts.delete(id);
-      locallyDurableMutations.delete(job.mutationId);
-    }
-  } catch (error) {
-    if (!jobIsCurrent(id, job)) {
-      // A sign-out/account switch may have queued fresh work while this older
-      // request was in flight. `finally` below wakes that newer generation.
-    } else if (error instanceof CloudWriteCancelled) {
-      const creds = configuredCreds;
-      if (creds && !pending.has(id)) pending.set(id, { ...job, creds });
-      ok = true;
-    } else if (error instanceof CloudPublicationFailure && error.outcome === "conflict") {
-      conflicted.add(id);
-      pending.delete(id);
-      clearRetry(id);
-      retryAttempts.delete(id);
-      conflictHandler?.(id);
-      ok = true;
-    } else if (error instanceof CloudPublicationFailure && error.outcome === "deleted") {
-      pending.delete(id);
-      clearRetry(id);
-      retryAttempts.delete(id);
-      warningHandler?.(
-        "This conversation was deleted on another device, so Clark Code stopped syncing it here.",
-      );
-      ok = true;
-    } else if (error instanceof CloudPublicationFailure && error.outcome === "rejected") {
-      pending.delete(id);
-      clearRetry(id);
-      retryAttempts.delete(id);
-      warningHandler?.(`This conversation could not sync: ${error.message}`);
-      ok = true;
-    } else {
-      // Transient (offline / backend not deployed). Requeue unless a newer push
-      // already superseded it, then retry without needing another user action.
-      const creds = configuredCreds;
-      if (creds && !pending.has(id)) pending.set(id, { ...job, creds });
-      retryPendingPush(
-        id,
-        error instanceof CloudPublicationFailure ? error.retryAfterMs : undefined,
-      );
-    }
-  } finally {
-    if (inflight.get(id) === job.mutationId) inflight.delete(id);
-  }
-  // Chain a newer snapshot after success. An account reset can replace a job
-  // while its old request is still in flight, so it also needs one fresh drain.
-  const next = pending.get(id);
-  if (
-    next
-    && jobIsCurrent(id, next)
-    && (ok || job.epoch !== cloudHistoryEpoch)
-  ) {
-    void drainPush(id);
-  }
+  const remaining = Math.max(1, deadline - Date.now());
+  return invoke<boolean>("desktop_conv_sync_flush", { timeoutMs: remaining });
 }
 
-async function waitForInflightPush(id: string): Promise<void> {
-  while (inflight.has(id)) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
-
-function forgetConversationPushState(id: string): void {
-  pending.delete(id);
-  clearRetry(id);
-  retryAttempts.delete(id);
-  lastSent.delete(id);
-  serverRevisions.delete(id);
-  conflicted.delete(id);
-  liveCheckpointBounds.forget(id);
-}
-
-/** Delete a conversation from the cloud. Tombstone local write scheduling first,
- * then wait for any already-dispatched PUT before issuing DELETE so a retry can
- * never recreate the conversation behind the user's back. */
+/** Delete a conversation from the cloud. Native `desktop_conv_delete` waits for
+ * any in-flight PUT under `CloudSyncEngine` before issuing cloud DELETE. */
 export async function cloudDelete(c: CloudCreds, id: string): Promise<void> {
   if (!sameCreds(configuredCreds, c)) return;
   const epoch = cloudHistoryEpoch;
@@ -580,14 +241,11 @@ export async function cloudDelete(c: CloudCreds, id: string): Promise<void> {
   deleting.add(id);
   forgetArtifactCloudConversation(id);
   deleteGenerations.set(id, generation);
-  forgetConversationPushState(id);
   try {
-    await waitForInflightPush(id);
+    await enqueueChains.get(id)?.catch(() => {});
     const creds = configuredCreds;
     if (epoch !== cloudHistoryEpoch || !creds) return;
-    await invoke("desktop_conv_delete", {
-      id,
-    });
+    await invoke("desktop_conv_delete", { id });
   } finally {
     if (deleteGenerations.get(id) === generation) {
       deleteGenerations.delete(id);

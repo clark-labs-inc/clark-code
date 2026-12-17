@@ -13,6 +13,7 @@ use std::sync::Arc;
 use agent_core::{Provider, Session, Snapshot};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::cloud_sync::CloudSyncEngine;
 use crate::product::{NeutralProduct, ProductIntegration};
 use crate::runtime_registry::{AccountKey, RuntimeRegistry};
 use crate::session_credentials::SessionCredentials;
@@ -58,6 +59,8 @@ pub struct AppState {
     /// Cloud-acknowledged transcript page cursors, scoped by native account
     /// and conversation. The renderer never chooses a publication cursor.
     pub(crate) history_cursors: Arc<Mutex<HashMap<(String, String), usize>>>,
+    /// Native single-flight cloud snapshot synchronization coordinator.
+    pub(crate) cloud_sync: Arc<CloudSyncEngine>,
     /// Once set, no new provider runs may start. Existing runs retain their
     /// guards and drain normally before the updater installs and restarts.
     update_draining: Arc<AtomicBool>,
@@ -92,6 +95,7 @@ impl AppState {
             credentials: Arc::new(SessionCredentials::with_policy(credential_policy)),
             account_lifecycle: Arc::new(RwLock::new(())),
             history_cursors: Arc::new(Mutex::new(HashMap::new())),
+            cloud_sync: Arc::new(CloudSyncEngine::new()),
             update_draining: Arc::new(AtomicBool::new(false)),
             active_runs: Arc::new(AtomicUsize::new(0)),
         }

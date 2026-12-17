@@ -13,9 +13,9 @@ pub(super) async fn append_transcript_pages(
     remote_host: Option<String>,
     mode: Option<String>,
     pages: Vec<agent_core::TranscriptPage>,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<(), PublicationFailure> {
-    let access = current_account_access(state.inner())
+    let access = current_account_access(state)
         .await
         .map_err(PublicationFailure::Retry)?;
     if pages.is_empty() || pages.len() > 4 {
@@ -36,7 +36,7 @@ pub(super) async fn append_transcript_pages(
             "pages": pages,
         }),
         &app,
-        state.inner(),
+        state,
     )
     .await
     .map_err(PublicationFailure::Retry)?
@@ -80,9 +80,9 @@ pub(super) async fn publish_snapshot_head(
     status: Option<String>,
     base_rev: Option<i64>,
     mutation_id: String,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<Value, PublicationFailure> {
-    let access = current_account_access(state.inner())
+    let access = current_account_access(state)
         .await
         .map_err(PublicationFailure::Retry)?;
     let owner_scope = access.owner_scope;
@@ -91,23 +91,6 @@ pub(super) async fn publish_snapshot_head(
         .get("history_checkpoint")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    if let Err(error) = crate::trajectory::wait_for_acknowledged_prefix(
-        crate::trajectory::outbox_path(&app).map_err(PublicationFailure::Retry)?,
-        owner_scope.clone(),
-        id.clone(),
-        checkpoint_seq,
-        std::time::Duration::from_secs(3),
-    )
-    .await
-    {
-        tracing::warn!(
-            event = "conversation_cloud_trajectory_barrier_bypassed",
-            conversation_id = %id,
-            checkpoint_seq,
-            %error,
-            "publishing authoritative snapshot head while trajectory outbox continues draining"
-        );
-    }
     if let Some(object) = snapshot.as_object_mut() {
         object.remove("history_checkpoint");
         object.remove("sync_pending");
@@ -149,7 +132,7 @@ pub(super) async fn publish_snapshot_head(
             "mutationId": mutation_id,
         }),
         &app,
-        state.inner(),
+        state,
     )
     .await
     .map_err(PublicationFailure::Retry)?
