@@ -19,6 +19,7 @@ mod document_preview;
 mod file_actions;
 mod integrations;
 mod markdown_export;
+mod mobile_remote;
 pub mod product;
 mod project_context;
 mod project_worktree;
@@ -353,6 +354,7 @@ pub fn run_with_product_and_context(
             commands::computer_use_recent_receipts,
             commands::session_open::session_open,
             commands::session_close,
+            commands::session_snapshot,
             commands::session_configure_cloud,
             app_updates_enabled,
             commands::update_begin_drain,
@@ -414,6 +416,10 @@ pub fn run_with_product_and_context(
             commands::desktop_conv_sync_enqueue,
             commands::desktop_conv_sync_flush,
             commands::desktop_conv_sync_reset,
+            mobile_remote::mobile_remote_configure,
+            mobile_remote::mobile_remote_stop,
+            mobile_remote::mobile_remote_refresh,
+            mobile_remote::mobile_remote_command_settled,
             commands::desktop_conv_delete,
             commands::desktop_conv_set_archived,
             commands::workspace_artifact_read,

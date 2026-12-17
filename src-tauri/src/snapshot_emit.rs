@@ -1,31 +1,46 @@
 //! The single boundary where a session projection crosses into the WebView.
 //!
-//! Every snapshot the UI renders passes through `emit_snapshot`. Routing all
-//! emit sites through one function buys two things that were previously
-//! impossible: one place to measure what the wire actually costs (see `perf`),
-//! and one place to replace the whole-snapshot payload with a delta without
-//! auditing a dozen call sites again.
-//!
-//! Tauri's event transport serializes the payload to JSON and then embeds that
-//! JSON in a JavaScript *source string* for `evaluateJavaScript:`, so the cost
-//! here scales with the whole conversation and is paid on the platform's main
-//! thread. Keep this function's body cheap and keep new work out of it.
+//! Full snapshots carry a monotonic `seq` so incremental `SnapshotDelta`
+//! frames can follow using `agent_core::projection::diff_timeline_after_apply`.
 
+use agent_core::projection::SnapshotDelta;
 use agent_core::Snapshot;
+use serde::Serialize;
 use tauri::AppHandle;
 
 pub(crate) const SNAPSHOT_EVENT: &str = "snapshot";
+pub(crate) const SNAPSHOT_DELTA_EVENT: &str = "snapshot-delta";
 
-/// Publish one session projection to the WebView.
+#[derive(Clone, Serialize)]
+pub(crate) struct SnapshotFrame<'a> {
+    pub seq: u64,
+    pub snapshot: &'a Snapshot,
+}
+
+/// Publish one full session projection to the WebView.
 #[cfg(not(feature = "perf-profiling"))]
-pub(crate) fn emit_snapshot(app: &AppHandle, snapshot: &Snapshot) {
+pub(crate) fn emit_snapshot(app: &AppHandle, seq: u64, snapshot: &Snapshot) {
     use tauri::Emitter;
 
-    let _ = app.emit(SNAPSHOT_EVENT, snapshot);
+    let _ = app.emit(SNAPSHOT_EVENT, SnapshotFrame { seq, snapshot });
+}
+
+/// Publish one incremental delta to the WebView.
+#[cfg(not(feature = "perf-profiling"))]
+pub(crate) fn emit_snapshot_delta(app: &AppHandle, delta: &SnapshotDelta) {
+    use tauri::Emitter;
+
+    let _ = app.emit(SNAPSHOT_DELTA_EVENT, delta);
 }
 
 /// Publish one session projection, recording what it cost to do so.
 #[cfg(feature = "perf-profiling")]
-pub(crate) fn emit_snapshot(app: &AppHandle, snapshot: &Snapshot) {
-    crate::perf::emit_snapshot_instrumented(app, snapshot);
+pub(crate) fn emit_snapshot(app: &AppHandle, seq: u64, snapshot: &Snapshot) {
+    crate::perf::emit_snapshot_instrumented(app, seq, snapshot);
+}
+
+/// Publish one incremental delta, recording what it cost to do so.
+#[cfg(feature = "perf-profiling")]
+pub(crate) fn emit_snapshot_delta(app: &AppHandle, delta: &SnapshotDelta) {
+    crate::perf::emit_snapshot_delta_instrumented(app, delta);
 }

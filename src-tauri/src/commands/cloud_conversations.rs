@@ -480,5 +480,6 @@ pub async fn desktop_conv_sync_flush(
 #[tauri::command]
 pub async fn desktop_conv_sync_reset(state: State<'_, AppState>) -> Result<(), String> {
     state.cloud_sync.reset();
+    state.mobile_remote.stop();
     Ok(())
 }

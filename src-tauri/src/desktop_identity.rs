@@ -3,10 +3,10 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct DesktopIdentity {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 fn scoped_identity(machine: &str) -> Result<String, String> {
@@ -79,8 +79,7 @@ fn machine_identity() -> Result<(String, String), String> {
     Err("Remote desktop control is unavailable on this platform".into())
 }
 
-#[tauri::command]
-pub async fn desktop_identity() -> Result<DesktopIdentity, String> {
+pub(crate) async fn resolve_desktop_identity() -> Result<DesktopIdentity, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let (machine, name) = machine_identity()?;
         Ok(DesktopIdentity {
@@ -90,6 +89,11 @@ pub async fn desktop_identity() -> Result<DesktopIdentity, String> {
     })
     .await
     .map_err(|_| "Could not identify this computer".to_string())?
+}
+
+#[tauri::command]
+pub async fn desktop_identity() -> Result<DesktopIdentity, String> {
+    resolve_desktop_identity().await
 }
 
 #[cfg(test)]

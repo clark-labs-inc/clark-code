@@ -136,7 +136,7 @@ async fn seal_interrupted_provider_run(
             Some("product cloud trajectory is not configured".into()),
         ),
     };
-    let snapshot = {
+    let (seq, snapshot) = {
         let mut session = entry.lock().await;
         for event in &terminal_events {
             apply(&mut session.snapshot, event);
@@ -144,10 +144,11 @@ async fn seal_interrupted_provider_run(
         if let Some(checkpoint) = checkpoint {
             session.snapshot.history_checkpoint = Some(checkpoint);
         }
-        session.snapshot.clone()
+        let seq = session.next_published_seq();
+        (seq, session.snapshot.clone())
     };
     record_conversation_diagnostics(conversation_id, &terminal_events);
-    crate::snapshot_emit::emit_snapshot(app, &snapshot);
+    crate::snapshot_emit::emit_snapshot(app, seq, &snapshot);
 
     if let Some(persistence_error) = persistence_error {
         tracing::error!(
@@ -372,17 +373,46 @@ async fn drain_provider_stream(
                 return DrainExit::Settled;
             }
         };
-        let snapshot = {
+        enum StreamEmission {
+            Delta(agent_core::projection::SnapshotDelta),
+            Full(u64, agent_core::Snapshot),
+        }
+        let emission = {
             let mut session = entry.lock().await;
+            let base_seq = session.published_seq;
+            let prev_offset = session.snapshot.timeline_offset;
+            let prev_timeline = session.snapshot.timeline.clone();
             for event in &events {
                 apply(&mut session.snapshot, event);
             }
             if checkpoint > 0 {
                 session.snapshot.history_checkpoint = Some(checkpoint);
             }
-            session.snapshot.clone()
+            let next_seq = session.next_published_seq();
+            if base_seq > 0 {
+                match agent_core::projection::diff_timeline_after_apply(
+                    prev_offset,
+                    &prev_timeline,
+                    &session.snapshot,
+                    &events,
+                    next_seq,
+                    base_seq,
+                ) {
+                    Some(delta) => StreamEmission::Delta(delta),
+                    None => StreamEmission::Full(next_seq, session.snapshot.clone()),
+                }
+            } else {
+                StreamEmission::Full(next_seq, session.snapshot.clone())
+            }
         };
-        crate::snapshot_emit::emit_snapshot(app, &snapshot);
+        match emission {
+            StreamEmission::Delta(delta) => {
+                crate::snapshot_emit::emit_snapshot_delta(app, &delta);
+            }
+            StreamEmission::Full(seq, snapshot) => {
+                crate::snapshot_emit::emit_snapshot(app, seq, &snapshot);
+            }
+        }
         for payload in specialist_projections {
             match state
                 .product

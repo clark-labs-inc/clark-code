@@ -66,12 +66,13 @@ pub async fn session_close(
         if let Some(trajectory) = trajectory {
             match trajectory.append(&terminal_events).await {
                 Ok(checkpoint) => {
-                    let snapshot = {
+                    let (seq, snapshot) = {
                         let mut live = entry.lock().await;
                         live.snapshot.history_checkpoint = Some(checkpoint);
-                        live.snapshot.clone()
+                        let seq = live.next_published_seq();
+                        (seq, live.snapshot.clone())
                     };
-                    crate::snapshot_emit::emit_snapshot(&app, &snapshot);
+                    crate::snapshot_emit::emit_snapshot(&app, seq, &snapshot);
                 }
                 Err(error) => {
                     terminal_error = Some(error);
@@ -79,11 +80,13 @@ pub async fn session_close(
                         "cloud-sync-warning",
                         "Clark Code stopped this session, but could not safely save its final state to product cloud.",
                     );
-                    crate::snapshot_emit::emit_snapshot(&app, &snapshot);
+                    let seq = entry.lock().await.next_published_seq();
+                    crate::snapshot_emit::emit_snapshot(&app, seq, &snapshot);
                 }
             }
         } else {
-            crate::snapshot_emit::emit_snapshot(&app, &snapshot);
+            let seq = entry.lock().await.next_published_seq();
+            crate::snapshot_emit::emit_snapshot(&app, seq, &snapshot);
         }
     }
 

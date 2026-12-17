@@ -161,51 +161,38 @@ pub(crate) fn flush() {
 /// the hot path and corrupt the number it was meant to produce. `RawValue`
 /// writes through verbatim under the `to_string` Tauri itself calls, so the
 /// wire bytes stay byte-identical to an uninstrumented build.
-pub(crate) fn emit_snapshot_instrumented(app: &AppHandle, snapshot: &Snapshot) {
+pub(crate) fn emit_snapshot_instrumented(app: &AppHandle, seq: u64, snapshot: &Snapshot) {
     let started = Instant::now();
-    let json = match serde_json::to_string(snapshot) {
+    let frame = crate::snapshot_emit::SnapshotFrame { seq, snapshot };
+    let json = match serde_json::to_string(&frame) {
         Ok(json) => json,
         Err(error) => {
             tracing::warn!(%error, "snapshot did not serialize; emitting through the plain path");
-            let _ = app.emit(crate::snapshot_emit::SNAPSHOT_EVENT, snapshot);
+            let _ = app.emit(crate::snapshot_emit::SNAPSHOT_EVENT, &frame);
             return;
         }
     };
     let serialize_us = started.elapsed().as_micros();
     let bytes = json.len();
-    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let perf_seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let emit_unix_us = now_unix_us();
 
     let tick = EmitTick {
-        seq,
+        seq: perf_seq,
         emit_unix_us,
         bytes,
         timeline_len: snapshot.timeline.len(),
         tool_calls_len: snapshot.tool_calls.len(),
     };
-    // All evals funnel through one event-loop queue, so the tick's arrival in
-    // the WebView bounds the snapshot's. Send it first.
-    //
-    // This is itself one extra eval per snapshot — a known perturbation of the
-    // measurement, but an ~80 byte payload against a transcript-sized one.
     let _ = app.emit(EMIT_TICK_EVENT, tick);
 
-    // SAFETY: `json` came straight from `serde_json::to_string` on a Snapshot,
-    // so it is a single well-formed JSON value with no surrounding whitespace —
-    // exactly the contract `from_string_unchecked` requires.
-    //
-    // The checked `from_string` would re-parse the whole payload to validate it,
-    // which on a megabyte transcript costs more than the serialization this
-    // meter exists to measure. (A debug build still re-parses under
-    // `debug_assert!`; the release profiling build, which is the one worth
-    // measuring, does not.)
     let raw = unsafe { serde_json::value::RawValue::from_string_unchecked(json) };
     let emit_started = Instant::now();
     let _ = app.emit(crate::snapshot_emit::SNAPSHOT_EVENT, &raw);
     let emit_us = emit_started.elapsed().as_micros();
 
     record(&EmitRecord {
-        seq,
+        seq: perf_seq,
         emit_unix_us,
         bytes,
         serialize_us,
@@ -214,6 +201,58 @@ pub(crate) fn emit_snapshot_instrumented(app: &AppHandle, snapshot: &Snapshot) {
         tool_calls_len: snapshot.tool_calls.len(),
         runs_len: snapshot.runs.len(),
         session: session_digest(snapshot),
+    });
+}
+
+pub(crate) fn emit_snapshot_delta_instrumented(
+    app: &AppHandle,
+    delta: &agent_core::projection::SnapshotDelta,
+) {
+    let started = Instant::now();
+    let json = match serde_json::to_string(delta) {
+        Ok(json) => json,
+        Err(error) => {
+            tracing::warn!(%error, "snapshot delta did not serialize; emitting through the plain path");
+            let _ = app.emit(crate::snapshot_emit::SNAPSHOT_DELTA_EVENT, delta);
+            return;
+        }
+    };
+    let serialize_us = started.elapsed().as_micros();
+    let bytes = json.len();
+    let perf_seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let emit_unix_us = now_unix_us();
+
+    let tick = EmitTick {
+        seq: perf_seq,
+        emit_unix_us,
+        bytes,
+        timeline_len: delta.timeline_from + delta.timeline_tail.len(),
+        tool_calls_len: delta.tool_calls.len(),
+    };
+    let _ = app.emit(EMIT_TICK_EVENT, tick);
+
+    let raw = unsafe { serde_json::value::RawValue::from_string_unchecked(json) };
+    let emit_started = Instant::now();
+    let _ = app.emit(crate::snapshot_emit::SNAPSHOT_DELTA_EVENT, &raw);
+    let emit_us = emit_started.elapsed().as_micros();
+
+    let mut hasher = DefaultHasher::new();
+    salt().hash(&mut hasher);
+    match delta.scalars.session.as_ref() {
+        Some(id) => id.as_str().hash(&mut hasher),
+        None => 0u8.hash(&mut hasher),
+    }
+
+    record(&EmitRecord {
+        seq: perf_seq,
+        emit_unix_us,
+        bytes,
+        serialize_us,
+        emit_us,
+        timeline_len: delta.timeline_from + delta.timeline_tail.len(),
+        tool_calls_len: delta.tool_calls.len(),
+        runs_len: delta.runs.len(),
+        session: hasher.finish(),
     });
 }
 

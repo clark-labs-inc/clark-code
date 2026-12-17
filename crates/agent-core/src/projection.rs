@@ -8,8 +8,8 @@ mod delta;
 mod transcript_pages;
 
 pub use delta::{
-    apply_delta, diff_after_apply, touched_keys, DeltaError, SnapshotDelta, SnapshotScalars,
-    TouchedKeys,
+    apply_delta, diff_after_apply, diff_timeline_after_apply, touched_keys, DeltaError,
+    SnapshotDelta, SnapshotScalars, TouchedKeys,
 };
 pub use transcript_pages::{
     TranscriptPage, TRANSCRIPT_PAGE_ITEMS, TRANSCRIPT_PAGE_TARGET_BYTES, TRANSCRIPT_TAIL_ITEMS,

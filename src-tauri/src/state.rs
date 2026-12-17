@@ -14,6 +14,7 @@ use agent_core::{Provider, Session, Snapshot};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::cloud_sync::CloudSyncEngine;
+use crate::mobile_remote::MobileRemoteHost;
 use crate::product::{NeutralProduct, ProductIntegration};
 use crate::runtime_registry::{AccountKey, RuntimeRegistry};
 use crate::session_credentials::SessionCredentials;
@@ -32,6 +33,9 @@ pub struct HostSession {
     pub session: Session,
     pub snapshot: Snapshot,
     pub trajectory: Option<CloudTrajectoryClient>,
+    /// Monotonic publication sequence paired with `snapshot` deltas emitted to
+    /// the WebView so out-of-order gaps trigger a clean `session_snapshot` resync.
+    pub published_seq: u64,
     /// Serializes snapshot projection with an explicit close. Without this,
     /// an asynchronous provider cancellation can append a stale event after a
     /// terminal close transition has been written.
@@ -39,6 +43,13 @@ pub struct HostSession {
     /// A close owns the terminal transition; later provider stream batches must
     /// be ignored rather than reopening the rendered run.
     pub closing: bool,
+}
+
+impl HostSession {
+    pub(crate) fn next_published_seq(&mut self) -> u64 {
+        self.published_seq = self.published_seq.saturating_add(1);
+        self.published_seq
+    }
 }
 
 /// Shared, thread-safe host state managed by Tauri.
@@ -61,6 +72,8 @@ pub struct AppState {
     pub(crate) history_cursors: Arc<Mutex<HashMap<(String, String), usize>>>,
     /// Native single-flight cloud snapshot synchronization coordinator.
     pub(crate) cloud_sync: Arc<CloudSyncEngine>,
+    /// Native headless mobile remote control daemon.
+    pub(crate) mobile_remote: Arc<MobileRemoteHost>,
     /// Once set, no new provider runs may start. Existing runs retain their
     /// guards and drain normally before the updater installs and restarts.
     update_draining: Arc<AtomicBool>,
@@ -96,6 +109,7 @@ impl AppState {
             account_lifecycle: Arc::new(RwLock::new(())),
             history_cursors: Arc::new(Mutex::new(HashMap::new())),
             cloud_sync: Arc::new(CloudSyncEngine::new()),
+            mobile_remote: Arc::new(MobileRemoteHost::new()),
             update_draining: Arc::new(AtomicBool::new(false)),
             active_runs: Arc::new(AtomicUsize::new(0)),
         }

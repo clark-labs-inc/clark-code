@@ -27,6 +27,7 @@ pub use computer_use::*;
 pub use desktop_artifacts::*;
 pub use local::*;
 pub use product::*;
+pub(crate) use product::dispatch_product_request;
 pub(crate) use project::project_executor;
 use prompt_admission::admit_and_append_prompt;
 pub(crate) use provider_launch::ProviderLaunchRequest;
@@ -436,6 +437,7 @@ async fn register_session(
         session: session.clone(),
         snapshot: snapshot.clone(),
         trajectory: None,
+        published_seq: 1,
         projection_gate: Arc::new(Mutex::new(())),
         closing: false,
     };
@@ -455,8 +457,29 @@ async fn register_session(
             tracing::warn!(%error, session = %replaced_id, "superseded provider close failed");
         }
     }
-    crate::snapshot_emit::emit_snapshot(app, &snapshot);
+    crate::snapshot_emit::emit_snapshot(app, 1, &snapshot);
     serde_json::to_value(&session).map_err(|e| e.to_string())
+}
+
+/// Return the full current projection with its monotonic publication sequence
+/// so a WebView that observed a delta sequence gap can resync cleanly.
+#[tauri::command]
+pub async fn session_snapshot(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let sid = SessionId::new(session_id);
+    let session_key = SessionKey::from_session(&sid)?;
+    let entry = state
+        .runtime_registry
+        .current_session_entry(&session_key)
+        .await
+        .ok_or("no such session")?;
+    let session = entry.lock().await;
+    Ok(serde_json::json!({
+        "seq": session.published_seq,
+        "snapshot": session.snapshot,
+    }))
 }
 
 #[tauri::command]
@@ -540,6 +563,15 @@ pub async fn steer(
     blocks: Vec<ContentBlock>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    steer_live_run(&app, state.inner(), session_id, blocks).await
+}
+
+pub(crate) async fn steer_live_run(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: String,
+    blocks: Vec<ContentBlock>,
+) -> Result<(), String> {
     let _account_lifecycle = state.account_lifecycle.read().await;
     let sid = SessionId::new(session_id);
     let session_key = SessionKey::from_session(&sid)?;
@@ -549,16 +581,20 @@ pub async fn steer(
         .await
         .ok_or("no such session")?;
 
-    let trajectory = entry
-        .lock()
-        .await
-        .trajectory
-        .clone()
-        .ok_or("product cloud trajectory is not configured for this session")?;
+    let (trajectory, projection_gate) = {
+        let live = entry.lock().await;
+        (
+            live.trajectory
+                .clone()
+                .ok_or("product cloud trajectory is not configured for this session")?,
+            live.projection_gate.clone(),
+        )
+    };
     let durable = user_message_events(&blocks);
     // Ask the provider first so a rejected steer is not journaled as accepted;
     // once accepted, commit it locally before rendering it.
-    {
+    let _projection = projection_gate.lock().await;
+    let (seq, snapshot) = {
         let mut s = entry.lock().await;
         s.provider
             .steer(
@@ -575,8 +611,10 @@ pub async fn steer(
             apply(&mut s.snapshot, event);
         }
         s.snapshot.history_checkpoint = Some(checkpoint);
-        crate::snapshot_emit::emit_snapshot(&app, &s.snapshot);
-    }
+        let seq = s.next_published_seq();
+        (seq, s.snapshot.clone())
+    };
+    crate::snapshot_emit::emit_snapshot(app, seq, &snapshot);
     Ok(())
 }
 
@@ -684,7 +722,8 @@ pub async fn prompt(
         // the reducer; a rejection below clears it directly.
         s.snapshot.starting = true;
         s.snapshot.history_checkpoint = Some(prompt_checkpoint);
-        crate::snapshot_emit::emit_snapshot(&app, &s.snapshot);
+        let seq = s.next_published_seq();
+        crate::snapshot_emit::emit_snapshot(&app, seq, &s.snapshot);
 
         s.provider
             .prompt(
@@ -703,7 +742,8 @@ pub async fn prompt(
             // state so the activity row does not stay animated under the error.
             let mut s = entry.lock().await;
             s.snapshot.starting = false;
-            crate::snapshot_emit::emit_snapshot(&app, &s.snapshot);
+            let seq = s.next_published_seq();
+            crate::snapshot_emit::emit_snapshot(&app, seq, &s.snapshot);
             tracing::error!(
                 event = "conversation_prompt_rejected",
                 conversation_id = %sid,
@@ -721,7 +761,8 @@ pub async fn prompt(
         None => {
             let mut session = entry.lock().await;
             session.snapshot.starting = false;
-            crate::snapshot_emit::emit_snapshot(&app, &session.snapshot);
+            let seq = session.next_published_seq();
+            crate::snapshot_emit::emit_snapshot(&app, seq, &session.snapshot);
             return Err("local agent prompt ended before it allocated a run".into());
         }
     };
@@ -730,7 +771,8 @@ pub async fn prompt(
         _ => {
             let mut session = entry.lock().await;
             session.snapshot.starting = false;
-            crate::snapshot_emit::emit_snapshot(&app, &session.snapshot);
+            let seq = session.next_published_seq();
+            crate::snapshot_emit::emit_snapshot(&app, seq, &session.snapshot);
             return Err("local agent prompt did not begin with a run identity".into());
         }
     };
@@ -747,12 +789,13 @@ pub async fn prompt(
     // inert because cancellation requires this exact run id. Returning from
     // the command still waits for the append below, so the prompt receipt does
     // not weaken the durable command boundary.
-    let allocated_snapshot = {
+    let (allocated_seq, allocated_snapshot) = {
         let mut session = entry.lock().await;
         apply(&mut session.snapshot, &first);
-        session.snapshot.clone()
+        let seq = session.next_published_seq();
+        (seq, session.snapshot.clone())
     };
-    crate::snapshot_emit::emit_snapshot(&app, &allocated_snapshot);
+    crate::snapshot_emit::emit_snapshot(&app, allocated_seq, &allocated_snapshot);
     let checkpoint = match trajectory.append(std::slice::from_ref(&first)).await {
         Ok(checkpoint) => checkpoint,
         Err(append_error) => {
@@ -771,12 +814,13 @@ pub async fn prompt(
             return Err(format!("save allocated run identity: {append_error}"));
         }
     };
-    let snapshot = {
+    let (seq, snapshot) = {
         let mut session = entry.lock().await;
         session.snapshot.history_checkpoint = Some(checkpoint);
-        session.snapshot.clone()
+        let seq = session.next_published_seq();
+        (seq, session.snapshot.clone())
     };
-    crate::snapshot_emit::emit_snapshot(&app, &snapshot);
+    crate::snapshot_emit::emit_snapshot(&app, seq, &snapshot);
 
     // Fold events into this session's snapshot and push each update to the
     // webview (tagged by `snapshot.session`, so the UI routes it correctly).
@@ -801,6 +845,14 @@ pub async fn compact(
     app: AppHandle,
     session_id: String,
     state: State<'_, AppState>,
+) -> Result<(), String> {
+    compact_live_session(&app, state.inner(), session_id).await
+}
+
+pub(crate) async fn compact_live_session(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: String,
 ) -> Result<(), String> {
     let _account_lifecycle = state.account_lifecycle.read().await;
     let run_guard = state.try_start_run().ok_or(
@@ -844,17 +896,18 @@ pub async fn compact(
             return Err(format!("save context compaction start: {append_error}"));
         }
     };
-    let snapshot = {
+    let (seq, snapshot) = {
         let mut session = entry.lock().await;
         apply(&mut session.snapshot, &first);
         session.snapshot.history_checkpoint = Some(checkpoint);
-        session.snapshot.clone()
+        let seq = session.next_published_seq();
+        (seq, session.snapshot.clone())
     };
-    crate::snapshot_emit::emit_snapshot(&app, &snapshot);
+    crate::snapshot_emit::emit_snapshot(app, seq, &snapshot);
 
     spawn_provider_stream(
-        app,
-        state.inner().clone(),
+        app.clone(),
+        state.clone(),
         entry,
         session_key,
         run,
@@ -869,6 +922,14 @@ pub async fn cancel(
     session_id: String,
     run_id: String,
     state: State<'_, AppState>,
+) -> Result<(), String> {
+    cancel_live_run(state.inner(), session_id, run_id).await
+}
+
+pub(crate) async fn cancel_live_run(
+    state: &AppState,
+    session_id: String,
+    run_id: String,
 ) -> Result<(), String> {
     let _account_lifecycle = state.account_lifecycle.read().await;
     let sid = SessionId::new(session_id);
@@ -900,6 +961,14 @@ pub async fn respond(
     session_id: String,
     response: ClientResponse,
     state: State<'_, AppState>,
+) -> Result<(), String> {
+    respond_live_session(state.inner(), session_id, response).await
+}
+
+pub(crate) async fn respond_live_session(
+    state: &AppState,
+    session_id: String,
+    response: ClientResponse,
 ) -> Result<(), String> {
     tracing::info!(
         event = "conversation_response_received",
@@ -1027,7 +1096,8 @@ pub async fn clear_goal(
     if let Some(checkpoint) = checkpoint {
         session.snapshot.history_checkpoint = Some(checkpoint);
     }
-    crate::snapshot_emit::emit_snapshot(&app, &session.snapshot);
+    let seq = session.next_published_seq();
+    crate::snapshot_emit::emit_snapshot(&app, seq, &session.snapshot);
     Ok(())
 }
 

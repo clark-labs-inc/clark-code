@@ -732,6 +732,7 @@ async fn cleanup_refuses_an_idle_live_session_using_the_checkout() {
                 session,
                 snapshot: Snapshot::new(),
                 trajectory: None,
+                published_seq: 0,
                 projection_gate: Arc::new(Mutex::new(())),
                 closing: false,
             })),

@@ -49,8 +49,16 @@ import {
   type SecurityScanRecord,
   type CollaborationMode,
 } from "./types";
+import {
+  applySnapshotDelta,
+  unwrapSnapshotPayload,
+  type WireSnapshotDelta,
+  type WireSnapshotFrame,
+} from "./snapshotDelta";
 
 export class TauriBridge implements CoreBridge {
+  private heldSnapshots = new Map<string, { seq: number; raw: WireSnapshot }>();
+  private resyncInFlight = new Set<string>();
   listProviders(): Promise<ProviderInfo[]> {
     return invoke<ProviderInfo[]>("provider_list");
   }
@@ -89,6 +97,8 @@ export class TauriBridge implements CoreBridge {
   }
 
   closeSession(sessionId: string): Promise<void> {
+    this.heldSnapshots.delete(sessionId);
+    this.resyncInFlight.delete(sessionId);
     return invoke("session_close", { sessionId });
   }
 
@@ -208,11 +218,54 @@ export class TauriBridge implements CoreBridge {
   }
 
   subscribe(handler: (snapshot: Snapshot) => void): () => void {
-    const unlisten = listen<WireSnapshot>("snapshot", (event) => {
-      handler(normalizeSnapshot(event.payload));
+    let active = true;
+    const resyncSession = (sessionId: string) => {
+      if (!active || this.resyncInFlight.has(sessionId)) return;
+      this.resyncInFlight.add(sessionId);
+      void invoke<WireSnapshotFrame>("session_snapshot", { sessionId })
+        .then((frame) => {
+          if (!active) return;
+          const current = this.heldSnapshots.get(sessionId);
+          if (current && frame.seq < current.seq) return;
+          this.heldSnapshots.set(sessionId, { seq: frame.seq, raw: frame.snapshot });
+          handler(normalizeSnapshot(frame.snapshot));
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.resyncInFlight.delete(sessionId);
+        });
+    };
+    const unlistenSnapshot = listen<WireSnapshot | WireSnapshotFrame>("snapshot", (event) => {
+      const { seq, snapshot } = unwrapSnapshotPayload(event.payload);
+      if (snapshot.session) {
+        const current = this.heldSnapshots.get(snapshot.session);
+        if (!current || seq === 0 || seq >= current.seq) {
+          this.heldSnapshots.set(snapshot.session, { seq, raw: snapshot });
+        }
+      }
+      handler(normalizeSnapshot(snapshot));
+    });
+    const unlistenDelta = listen<WireSnapshotDelta>("snapshot-delta", (event) => {
+      const delta = event.payload;
+      const sessionId = delta.scalars.session;
+      if (!sessionId) return;
+      const current = this.heldSnapshots.get(sessionId);
+      if (!current) {
+        resyncSession(sessionId);
+        return;
+      }
+      const next = applySnapshotDelta(current.raw, delta, current.seq);
+      if (!next) {
+        if (delta.seq > current.seq) resyncSession(sessionId);
+        return;
+      }
+      this.heldSnapshots.set(sessionId, { seq: delta.seq, raw: next });
+      handler(normalizeSnapshot(next));
     });
     return () => {
-      void unlisten.then((fn) => fn());
+      active = false;
+      void unlistenSnapshot.then((fn) => fn());
+      void unlistenDelta.then((fn) => fn());
     };
   }
 

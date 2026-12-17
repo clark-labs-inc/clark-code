@@ -83,6 +83,7 @@ fn test_session(account: AccountKey, id: &str) -> Arc<Mutex<HostSession>> {
         },
         snapshot: Snapshot::default(),
         trajectory: None,
+        published_seq: 0,
         projection_gate: Arc::new(Mutex::new(())),
         closing: false,
     }))
@@ -267,6 +268,7 @@ async fn whole_app_shutdown_unpublishes_and_closes_live_sessions() {
                 },
                 snapshot: Snapshot::default(),
                 trajectory: None,
+                published_seq: 0,
                 projection_gate: Arc::new(Mutex::new(())),
                 closing: false,
             })),

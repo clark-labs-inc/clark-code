@@ -107,6 +107,11 @@ export class SnapshotPathRecorder {
           this.lastArrival = { at: performance.now(), tick: this.pendingTicks.shift() ?? null };
         }),
       );
+      this.unlisteners.push(
+        await listen("snapshot-delta", () => {
+          this.lastArrival = { at: performance.now(), tick: this.pendingTicks.shift() ?? null };
+        }),
+      );
     } catch {
       // Not running under the host.
     }

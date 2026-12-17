@@ -240,10 +240,31 @@ pub fn diff_after_apply(
     seq: u64,
     base_seq: u64,
 ) -> Option<SnapshotDelta> {
-    if previous.timeline_offset != projected.timeline_offset {
+    diff_timeline_after_apply(
+        previous.timeline_offset,
+        &previous.timeline,
+        projected,
+        events,
+        seq,
+        base_seq,
+    )
+}
+
+/// Variant of [`diff_after_apply`] taking only the previous `timeline_offset`
+/// and `timeline` slice so hosts never need to clone large `tool_calls` maps
+/// before applying a batch.
+pub fn diff_timeline_after_apply(
+    previous_offset: usize,
+    previous_timeline: &[TimelineItem],
+    projected: &Snapshot,
+    events: &[AgentEvent],
+    seq: u64,
+    base_seq: u64,
+) -> Option<SnapshotDelta> {
+    if previous_offset != projected.timeline_offset {
         return None;
     }
-    if projected.timeline.len() < previous.timeline.len() {
+    if projected.timeline.len() < previous_timeline.len() {
         return None;
     }
 
@@ -251,9 +272,9 @@ pub fn diff_after_apply(
     // batch only appended. Scanning forward (rather than walking back from the
     // end) is what makes an in-place rewrite behind unchanged trailing items
     // visible — the case that breaks any suffix-shaped assumption.
-    let shared = previous.timeline.len();
+    let shared = previous_timeline.len();
     let local_from = (0..shared)
-        .find(|index| previous.timeline[*index] != projected.timeline[*index])
+        .find(|index| previous_timeline[*index] != projected.timeline[*index])
         .unwrap_or(shared);
 
     let touched = touched_keys(events, projected);
